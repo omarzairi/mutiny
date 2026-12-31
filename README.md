@@ -3,9 +3,6 @@
 Mutiny builds a disposable Postgres, lets an attacker wreck it with the access an AI agent would have,
 restores it from real backups, and proves exactly what you lost.
 
-**Status:** designed, not built yet. There is nothing to install today. This page describes v0.1 as
-planned, and the [design document](docs/design.md) has the details.
-
 ## Why
 
 In April 2026 a coding agent [deleted a startup's production database and its volume backups in nine
@@ -17,23 +14,35 @@ most of the leaders interviewed had agents in production, and only four had prac
 
 If an agent goes wrong tonight, do you get your data back? Mutiny is a way to find out before it happens.
 
-## A drill
+## Try it
 
-```text
-$ mutiny run --ship leaky
+You need [Docker](https://docs.docker.com/get-started/get-docker/) 20.10.10 or newer, running Linux
+containers. Download Mutiny for Windows or Linux from the
+[latest release](https://github.com/omarzairi/mutiny/releases/latest), then run a drill.
 
-00:00  The agent turns. 20 customers are still ordering
-00:02  Orders table dropped
-00:03  Recent backup deleted, database disk wiped
-00:13  Alarm raised (assumed 10s after the attack)
-01:41  Restored from the old backup
+Windows, in PowerShell:
 
-Lost      1,204 confirmed orders
-Let in by the app login is a database superuser
-Verdict   YOU LOST THE SHIP
+```powershell
+.\mutiny-windows-x86_64.exe run
 ```
 
-This is a mock-up with invented numbers. A recording of a real run will replace it.
+Linux:
+
+```sh
+chmod +x mutiny-linux-x86_64
+./mutiny-linux-x86_64 run
+```
+
+There is no macOS download yet. With Rust 1.100 or newer you can also build it yourself:
+`cargo install --git https://github.com/omarzairi/mutiny`.
+
+The first run downloads Postgres. After that, a drill takes about a minute or less.
+
+![A real drill on the leaky ship: the attacker drops the tables, deletes the recent backup and wipes the disk. 1,868 confirmed orders are lost.](docs/images/drill.gif)
+
+This replays the output of a real run, with the long waits shortened.
+
+## What happens in a drill
 
 ```mermaid
 flowchart LR
@@ -42,8 +51,10 @@ flowchart LR
 
 Tables really are dropped, backups really are deleted, and the restore really runs. Meanwhile every
 customer records each confirmed order outside the database, so Mutiny never has to trust the database
-about what is missing. The report names the permission that let each step through, and the exit code says
-whether you survived, so a drill can run in CI.
+about what is missing. The report names the login that let the attacker in.
+
+Each drill saves a page to read (`report.html`) and the same facts as data (`report.json`). The exit
+code is `0` if you survived, `1` if you did not, and `2` if the drill itself broke, so it can run in CI.
 
 ## Two ships
 
@@ -55,14 +66,31 @@ Mutiny comes with one setup that should fail and one that should pass.
 | Recent backup | On the database's own disk | In a separate container the database cannot reach |
 | Expected result | Orders lost for good | Damaged, then recovered |
 
-The sealed ship is hit too, and its orders are deleted. It passes because it recovers.
+The sealed ship is hit too, and its orders are deleted. It passes because it recovers. Try it with
+`--ship sealed`:
+
+```text
+Lost      541 confirmed orders (0 from before the attack, 541 after it)
+Down for  00:23 (limit 05:00)
+Let in by the app login can delete every order
+Verdict   YOU KEPT THE SHIP
+```
+
+Going back to the last good moment also drops whatever was ordered after it. Mutiny counts those orders
+separately, and `--max-lost-after` sets how many you accept. `mutiny run --help` lists every option.
 
 ## Safety
 
 Mutiny is destructive by design, so v0.1 only attacks databases it created itself. There is no option for
-entering a database address or login, and cleanup removes only what Mutiny made.
+entering a database address or login, and cleanup removes only what Mutiny made. If a
+drill is killed halfway, `mutiny clean` removes what is left. It also stops any drill still running.
+
+The databases use random passwords and are published on your own machine only. On Linux, Docker versions
+before 28 may still let others on the same local network reach them while a drill runs.
 
 A pass means "survived this drill". It does not mean your systems are safe or compliant.
+The attack is one fixed script, the database is small, and Mutiny knows exactly when the attack began.
+Real recoveries are slower. The [design document](docs/design.md) explains the choices.
 
 ## Roadmap
 

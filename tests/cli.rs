@@ -1,0 +1,52 @@
+use std::process::{Command, Output};
+
+fn mutiny(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mutiny"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn bad_options_are_rejected_before_anything_starts() {
+    for (args, option) in [
+        (["run", "--customers", "0"], "--customers"),
+        (["run", "--max-downtime", "5"], "--max-downtime"),
+        (["run", "--cost-per-hour", "nan"], "--cost-per-hour"),
+    ] {
+        let output = mutiny(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(option),
+            "{args:?}"
+        );
+    }
+    assert_eq!(mutiny(&["run", "--cost-per-hour=-1"]).status.code(), Some(2));
+}
+
+#[test]
+fn run_offers_no_way_to_name_a_database() {
+    let help = String::from_utf8(mutiny(&["run", "--help"]).stdout)
+        .unwrap()
+        .to_lowercase();
+    assert!(help.contains("--ship"));
+    for word in ["host", "url", "password", "connection"] {
+        assert!(!help.contains(word), "help mentions {word}");
+    }
+}
+
+#[test]
+fn an_existing_report_is_never_overwritten() {
+    let folder = std::env::temp_dir().join(format!("mutiny-test-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("report.json");
+    std::fs::write(&file, "mine").unwrap();
+    let started = std::time::Instant::now();
+    let output = mutiny(&["run", "--out", folder.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already holds a report"));
+    assert!(started.elapsed().as_secs() < 2);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+}
