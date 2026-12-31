@@ -5,7 +5,7 @@ use clap::Parser;
 use mutiny::cli::{Cli, Command, RunArgs};
 use mutiny::drill::{self, DrillOptions};
 use mutiny::harbor::{self, Harbor};
-use mutiny::report;
+use mutiny::report::{self, Folder};
 use mutiny::verdict::Limits;
 use tokio::signal::ctrl_c;
 
@@ -27,7 +27,12 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: RunArgs) -> Result<u8> {
+    let chosen = args.out.map(Folder::claim).transpose()?;
     let harbor = Harbor::open().await?;
+    let folder = match chosen {
+        Some(folder) => folder,
+        None => Folder::claim(format!("mutiny-report-{}", harbor.run_id()).into())?,
+    };
     let options = DrillOptions {
         ship: args.ship,
         customers: args.customers,
@@ -40,21 +45,29 @@ async fn run(args: RunArgs) -> Result<u8> {
         seed: args.seed.unwrap_or_else(rand::random),
         sabotage: None,
     };
-    let report = tokio::select! {
-        report = drill::run(&harbor, options, |line| println!("{line}")) => report?,
-        _ = ctrl_c() => return stop_early(&harbor).await,
+    let finished = tokio::select! {
+        result = drill::run(&harbor, options, |line| println!("{line}")) => result.map(Some),
+        _ = ctrl_c() => stop_early(&harbor).await.map(|()| None),
+    };
+    let report = match finished {
+        Ok(Some(report)) => report,
+        unfinished => {
+            folder.abandon();
+            return unfinished.map(|_| BROKEN);
+        }
     };
     print!("\n{}", report::terminal(&report));
+    println!("\nFull report: {}", folder.save(&report)?.display());
     Ok(if report.verdict.survived { SURVIVED } else { LOST })
 }
 
-async fn stop_early(harbor: &Harbor) -> Result<u8> {
+async fn stop_early(harbor: &Harbor) -> Result<()> {
     eprintln!("Stopping and cleaning up. Press Ctrl+C again to leave now.");
     tokio::select! {
         result = harbor.sink() => result?,
         _ = ctrl_c() => eprintln!("Run \"mutiny clean\" to remove what is left."),
     }
-    Ok(BROKEN)
+    Ok(())
 }
 
 async fn clean() -> Result<u8> {
