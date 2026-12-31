@@ -106,6 +106,23 @@ can see what a faster reaction saves.
 It reads backups made by `pg_dump` from Postgres 17 or older. Extensions outside the standard Postgres
 image are not supported. The [v0.2 design](docs/design-v0.2.md) lists the other limits.
 
+## In your pipeline
+
+The GitHub Action runs the same drill on every change, or every night. It fails the job when the ship is
+lost, and puts the result on the run's summary page.
+
+```yaml
+- uses: omarzairi/mutiny@main
+  with:
+    backup: shop.dump
+    roles: roles.sql
+    login: shop_app
+    max-downtime: 10m
+```
+
+Without `backup` it attacks a built-in ship. It needs a Linux x64 runner, such as `ubuntu-latest`.
+[`action.yml`](action.yml) lists every input.
+
 ## Safety
 
 Mutiny is destructive by design, so it only attacks databases it created itself. There is no option for
@@ -128,7 +145,7 @@ Real recoveries are slower. The [design document](docs/design.md) explains the c
 | Release | What it adds |
 |---|---|
 | v0.1 Live drill | Postgres, one scripted attack, two ships, one report |
-| v0.2 Your ship | Drills on a disposable restore of your own backup, with a kill switch. A GitHub Action follows |
+| v0.2 Your ship | Drills on a disposable restore of your own backup, with a kill switch and a GitHub Action |
 | v0.3 AI mutineer | A real model attacks. Runs are recorded and replayed, so results can be repeated |
 | v0.4 Arena | Agent undo and safety tools under attack, compared side by side |
 
