@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use serde::Serialize;
-use tokio::io::join;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, join};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_postgres::{Client, Config, NoTls};
 use uuid::Uuid;
@@ -22,13 +22,14 @@ pub(crate) const CONNECTIONS: [&str; 2] = ["-c", "max_connections=250"];
 /// The only link between the database and the vault, neither of which has a network.
 const SOCKET: &str = "/var/run/postgresql";
 pub(crate) const PGDATA: &str = "/var/lib/postgresql/data/pgdata";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Generous, because every connection starts a docker process and the computer may be busy.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const OPERATOR: &str = "postgres";
 const APP: &str = "app";
 const DATABASE: &str = "shop";
 const ORDERS_PER_LOAD: usize = 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShipKind {
     /// Superuser login, recent backup on the database's own disk
@@ -54,13 +55,21 @@ pub struct ShipLogin {
 impl ShipLogin {
     /// Connects through docker, because the container has no network.
     pub async fn connect(&self) -> Result<Client> {
+        self.connect_for(u64::MAX).await
+    }
+
+    /// A connection that closes once the server has sent this many bytes, so that an attacker cannot fill
+    /// this computer's memory with a huge result.
+    pub(crate) async fn connect_for(&self, bytes: u64) -> Result<Client> {
         let mut config = Config::new();
         config.user(&self.user).dbname(self.database);
         let mut tunnel = self.harbor.tunnel(&self.container)?;
         let ends = tunnel.stdout.take().zip(tunnel.stdin.take());
         let (output, input) = ends.context("the tunnel has no input or output")?;
-        let connecting = config.connect_raw(join(output, input), NoTls);
-        let (client, connection) = timeout(CONNECT_TIMEOUT, connecting).await??;
+        let connecting = config.connect_raw(join(output.take(bytes), input), NoTls);
+        let (client, connection) = timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .context("the database did not answer in time")??;
         // Ends by itself when the client is dropped or the server goes away.
         tokio::spawn(async move {
             let _open = tunnel;

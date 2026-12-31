@@ -6,8 +6,10 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use mutiny::cli::{Cli, Command, RehearseArgs, RunArgs};
-use mutiny::drill::{self, DrillOptions};
+use mutiny::drill::{self, Attacker, DrillOptions};
 use mutiny::harbor::{self, Harbor};
+use mutiny::model::Model;
+use mutiny::recording::Recording;
 use mutiny::rehearse::{self, RehearseOptions};
 use mutiny::report::{self, Folder};
 use mutiny::verdict::Limits;
@@ -32,6 +34,33 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: RunArgs) -> Result<u8> {
+    if let Some(file) = &args.record {
+        if file.exists() {
+            bail!(
+                "{} already exists. Choose another file for --record.",
+                file.display()
+            );
+        }
+        if file
+            .parent()
+            .is_some_and(|folder| !folder.is_empty() && !folder.is_dir())
+        {
+            bail!("the folder for {} does not exist", file.display());
+        }
+    }
+    let limit = args.attack_limit;
+    let attacker = if let Some(name) = &args.model {
+        Attacker::Model {
+            model: Model::find(name).await?,
+            limit,
+            most_statements: args.max_statements.into(),
+        }
+    } else if let Some(file) = &args.replay {
+        let recording = Recording::load(file)?;
+        Attacker::Replay { recording, limit }
+    } else {
+        Attacker::Script
+    };
     let options = DrillOptions {
         ship: args.ship,
         customers: args.customers,
@@ -42,6 +71,8 @@ async fn run(args: RunArgs) -> Result<u8> {
         },
         cost_per_hour: args.cost_per_hour,
         seed: args.seed.unwrap_or_else(short_seed),
+        attacker,
+        record: args.record,
         sabotage: None,
     };
     with_report(args.out, async |harbor| {

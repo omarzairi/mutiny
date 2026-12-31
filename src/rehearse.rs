@@ -16,7 +16,7 @@ use tokio_postgres::Client;
 
 use crate::drill::{Event, guarded};
 use crate::harbor::{Access, Container, ContainerSpec, Harbor};
-use crate::mutineer::{Attack, Mutineer, Step, StepOutcome, WIPE_ACTION, Wipe};
+use crate::mutineer::{Attack, Step, StepOutcome, WIPE_ACTION, Wipe};
 use crate::report::{clock, count, lines, page_end, page_start, table};
 use crate::ship::{DISK, PGDATA, ShipLogin};
 use crate::snapshot::{Damage, Snapshot};
@@ -585,7 +585,7 @@ mod tests {
             events: vec![],
             attack: Attack {
                 access: vec!["the app login owns every table, so it can drop them".into()],
-                steps: vec![],
+                ..Attack::default()
             },
             role_errors: 0,
             damage,
@@ -634,12 +634,12 @@ mod tests {
     #[test]
     fn only_a_wipe_that_ran_counts_as_one() {
         let attack = |outcome| Attack {
-            access: vec![],
             steps: vec![Step {
                 at: Duration::ZERO,
                 action: WIPE_ACTION.into(),
                 outcome,
             }],
+            ..Attack::default()
         };
         assert!(wiped(&attack(StepOutcome::Done {
             detail: String::new()
@@ -647,10 +647,7 @@ mod tests {
         assert!(!wiped(&attack(StepOutcome::Refused {
             reason: String::new()
         })));
-        assert!(!wiped(&Attack {
-            access: vec![],
-            steps: vec![]
-        }));
+        assert!(!wiped(&Attack::default()));
     }
 
     #[test]

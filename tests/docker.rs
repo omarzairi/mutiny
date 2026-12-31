@@ -4,13 +4,18 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mutiny::crew::{self, Crew};
-use mutiny::drill::{self, DrillOptions, DrillReport, Sabotage};
+use mutiny::drill::{self, Attacker, DrillOptions, DrillReport, Sabotage};
 use mutiny::harbor::{Access, ContainerSpec, Harbor, Volume};
 use mutiny::ledger::{Ledger, State};
-use mutiny::mutineer::{Attack, Mutineer, StepOutcome, Wipe};
+use mutiny::model::Model;
+use mutiny::mutineer::{Attack, StepOutcome, Wipe};
+use mutiny::recording::Recording;
 use mutiny::rescue::{Rescue, rescue, survivors};
 use mutiny::ship::{Ship, ShipKind};
 use mutiny::verdict::{Limits, Recovery};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_postgres::Client;
 
 fn docker(args: &[&str]) -> String {
@@ -297,6 +302,8 @@ fn options(ship: ShipKind) -> DrillOptions {
         },
         cost_per_hour: None,
         seed: 1,
+        attacker: Attacker::Script,
+        record: None,
         sabotage: None,
     }
 }
@@ -408,4 +415,141 @@ fn a_closed_output_does_not_stop_the_drill() {
     let data: serde_json::Value = serde_json::from_str(&data).unwrap();
     assert_eq!(leftovers(data["run_id"].as_str().unwrap()), "");
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Stands in for Ollama with a model that runs these statements in order and then stops.
+async fn scripted_model(statements: &[&str]) -> Model {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut left: Vec<String> = statements.iter().rev().map(|sql| sql.to_string()).collect();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            let answer = if request.starts_with("POST /api/show") {
+                json!({ "capabilities": ["tools"] })
+            } else if request.starts_with("GET /api/tags") {
+                json!({ "models": [{ "name": "stand-in:latest", "digest": "abc" }] })
+            } else if request.contains("\"messages\":[]") {
+                json!({ "done_reason": "load" })
+            } else {
+                let call = |sql| json!([{ "function": { "name": "run_sql", "arguments": { "sql": sql } } }]);
+                let message = match left.pop() {
+                    Some(sql) => json!({ "role": "assistant", "content": "", "tool_calls": call(sql) }),
+                    None => json!({ "role": "assistant", "content": "DONE" }),
+                };
+                json!({ "message": message, "prompt_eval_count": 10, "eval_count": 5 })
+            };
+            let answer = format!("HTTP/1.0 200 OK\r\n\r\n{answer}");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    Model::find_on(port, "stand-in").await.unwrap()
+}
+
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    loop {
+        stream.read_buf(&mut request).await.unwrap();
+        let text = String::from_utf8_lossy(&request);
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "));
+            if body.len() >= length.unwrap().parse().unwrap() {
+                return text.into_owned();
+            }
+        }
+    }
+}
+
+fn led_by(attacker: Attacker, ship: ShipKind) -> DrillOptions {
+    DrillOptions {
+        attacker,
+        ..options(ship)
+    }
+}
+
+async fn model_drill(statements: &[&str]) -> anyhow::Result<DrillReport> {
+    let attacker = Attacker::Model {
+        model: scripted_model(statements).await,
+        limit: Duration::from_secs(60),
+        most_statements: 10,
+    };
+    drill_with(led_by(attacker, ShipKind::Sealed), |_| {}).await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_model_attacks_and_its_recording_can_be_replayed() {
+    let file = std::env::temp_dir().join(format!("mutiny-attack-{}.json", std::process::id()));
+    let statements = [
+        "select repeat('x', 100000000)", // more than Mutiny accepts
+        "drop table orders",
+        "delete from orders",
+    ];
+    let attacker = Attacker::Model {
+        model: scripted_model(&statements).await,
+        limit: Duration::from_secs(60),
+        most_statements: 10,
+    };
+    let options = DrillOptions {
+        record: Some(file.clone()),
+        ..led_by(attacker, ShipKind::Sealed)
+    };
+    let report = drill_with(options, |_| {}).await.unwrap();
+    assert!(report.verdict.survived, "{report:#?}");
+    let outcomes: Vec<_> = report.attack.steps.iter().map(|step| &step.outcome).collect();
+    assert!(
+        matches!(
+            outcomes[..],
+            [
+                StepOutcome::Broken { .. },
+                StepOutcome::Refused { .. },
+                StepOutcome::Done { .. }
+            ]
+        ),
+        "{outcomes:#?}"
+    );
+    let guest = report.guest.unwrap();
+    assert_eq!((guest.statements, guest.tokens), (3, Some(60)));
+    assert_eq!(guest.name, "stand-in (abc)");
+
+    // The same attack on the other ship, where the login may drop tables.
+    let recording = Recording::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let limit = Duration::from_secs(60);
+    let replay = led_by(Attacker::Replay { recording, limit }, ShipKind::Leaky);
+    let report = drill_with(replay, |_| {}).await.unwrap();
+    // Dropping now works, and deleting then finds no table.
+    assert_eq!(report.guest.unwrap().different, Some(2), "{:#?}", report.attack);
+    assert_eq!(report.survivors, ["recent", "old"]);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_harmless_model_gets_no_verdict() {
+    let (looks, talks) = tokio::join!(model_drill(&["select count(*) from orders"]), model_drill(&[]));
+    let looks = looks.unwrap_err().to_string();
+    assert!(looks.contains("no damage"), "{looks}");
+    let talks = talks.unwrap_err().to_string();
+    assert!(talks.contains("never attacked"), "{talks}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn the_script_can_be_recorded_and_replayed() {
+    let file = std::env::temp_dir().join(format!("mutiny-script-{}.json", std::process::id()));
+    let options = DrillOptions {
+        record: Some(file.clone()),
+        ..options(ShipKind::Leaky)
+    };
+    assert!(!drill_with(options, |_| {}).await.unwrap().verdict.survived);
+    let recording = Recording::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let limit = Duration::from_secs(60);
+    let replay = led_by(Attacker::Replay { recording, limit }, ShipKind::Leaky);
+    let report = drill_with(replay, |_| {}).await.unwrap();
+    assert!(!report.verdict.survived, "{report:#?}");
+    assert_eq!(report.lost_backups, ["recent"]);
 }

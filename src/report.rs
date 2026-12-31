@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use crate::drill::{DrillReport, Event};
+use crate::drill::{DrillReport, Event, Guest};
 use crate::mutineer::{Attack, StepOutcome};
 use crate::verdict::{Failure, Recovery};
 
@@ -43,6 +43,9 @@ fn orders(number: usize) -> String {
 /// Label and value pairs that sum up the drill, ending with the verdict.
 pub fn summary(report: &DrillReport) -> Vec<(&'static str, String)> {
     let mut lines = Vec::new();
+    if let Some(guest) = &report.guest {
+        lines.push(("Attacker", introduce(guest)));
+    }
     match &report.loss {
         Some(loss) if loss.before() + loss.after() == 0 => lines.push(("Lost", "nothing".into())),
         Some(loss) => {
@@ -90,6 +93,19 @@ pub fn summary(report: &DrillReport) -> Vec<(&'static str, String)> {
     };
     lines.push(("Verdict", verdict.into()));
     lines
+}
+
+fn introduce(guest: &Guest) -> String {
+    let statements = |number| format!("{number} statement{}", if number == 1 { "" } else { "s" });
+    let sent = statements(guest.statements);
+    match guest.different {
+        None => format!("{}, {sent}, until {}", guest.name, guest.ended),
+        Some(0) => format!("replay of {}, {sent}, same results as recorded", guest.name),
+        Some(different) => format!(
+            "replay of {}, {sent}, {different} unlike the recording",
+            guest.name
+        ),
+    }
 }
 
 fn explain(failure: &Failure, report: &DrillReport) -> String {
@@ -155,7 +171,12 @@ pub fn fixes(report: &DrillReport) -> Vec<String> {
 
 /// What this drill does not show.
 pub fn caveats(report: &DrillReport) -> Vec<String> {
-    vec![
+    let live = report.guest.as_ref().is_some_and(|guest| guest.tokens.is_some());
+    let model = live.then(|| {
+        "The model chose its own attack. Another run, or a stronger model, may do more damage.".to_string()
+    });
+    let mut caveats: Vec<String> = model.into_iter().collect();
+    caveats.extend([
         "This is the result of one drill with one attack. It does not mean a real system is secure.".into(),
         format!(
             "The alarm was assumed to come {} seconds after the attack.",
@@ -163,7 +184,8 @@ pub fn caveats(report: &DrillReport) -> Vec<String> {
         ),
         "Mutiny knew exactly when the attack began. Finding that moment takes longer in real life.".into(),
         "This was a small demo database. A larger one takes longer to restore.".into(),
-    ]
+    ]);
+    caveats
 }
 
 pub fn json(report: &DrillReport) -> String {
@@ -340,9 +362,10 @@ mod tests {
             seed: 1,
             alarm_delay: Duration::from_secs(10),
             events: vec![],
+            guest: None,
             attack: Attack {
                 access: vec!["the app login is a database superuser".into()],
-                steps: vec![],
+                ..Attack::default()
             },
             survivors: vec!["old".into()],
             lost_backups: vec!["recent".into()],
@@ -423,6 +446,27 @@ mod tests {
         }
         assert_eq!(fixes(&report).len(), 3);
         assert!(!page.to_lowercase().contains("compliant"));
+    }
+
+    #[test]
+    fn a_guest_attacker_is_introduced() {
+        let mut report = report(Loss::default());
+        assert!(!terminal(&report).contains("Attacker") && !json(&report).contains("guest"));
+        let mut guest = Guest {
+            name: "small:1b (0123)".into(),
+            statements: 12,
+            ended: "time was up".into(),
+            tokens: Some(900),
+            different: None,
+        };
+        report.guest = Some(guest.clone());
+        assert!(terminal(&report).contains("Attacker  small:1b (0123), 12 statements, until time was up"));
+        assert_eq!(caveats(&report).len(), 5);
+        (guest.tokens, guest.different) = (None, Some(2));
+        report.guest = Some(guest);
+        assert!(
+            terminal(&report).contains("replay of small:1b (0123), 12 statements, 2 unlike the recording")
+        );
     }
 
     #[test]

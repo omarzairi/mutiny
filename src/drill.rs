@@ -2,22 +2,25 @@
 
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::error::SqlState;
 
 use crate::crew::{self, Crew};
 use crate::harbor::Harbor;
 use crate::ledger::Ledger;
-use crate::mutineer::{Attack, Mutineer, StepOutcome, Wipe};
+use crate::model::Model;
+use crate::mutineer::{Attack, Step, StepOutcome, Wipe};
+use crate::recording::Recording;
 use crate::report::clock;
 use crate::rescue::{Rescue, rescue, survivors};
-use crate::ship::{Ship, ShipKind, ShipLogin};
+use crate::ship::{Backup, Ship, ShipKind, ShipLogin};
 use crate::verdict::{Limits, Loss, Recovery, Verdict, compare, judge};
 
 /// How long customers order before the attack, once the backups are known to work.
@@ -32,8 +35,38 @@ pub struct DrillOptions {
     pub limits: Limits,
     pub cost_per_hour: Option<f64>,
     pub seed: u64,
+    pub attacker: Attacker,
+    /// Where to save the attack.
+    pub record: Option<PathBuf>,
     /// Breaks something in secret to test Mutiny itself. The command line cannot set this.
     pub sabotage: Option<Sabotage>,
+}
+
+pub enum Attacker {
+    Script,
+    Model {
+        model: Model,
+        limit: Duration,
+        most_statements: usize,
+    },
+    Replay {
+        recording: Recording,
+        limit: Duration,
+    },
+}
+
+/// Who attacked, when it was not the script.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Guest {
+    pub name: String,
+    pub statements: usize,
+    pub ended: String,
+    /// Tokens a live model read and wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// Statements of a replay that ended in another way than when they were recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub different: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +94,9 @@ pub struct DrillReport {
     #[serde(serialize_with = "crate::verdict::seconds")]
     pub alarm_delay: Duration,
     pub events: Vec<Event>,
+    /// Missing when the built-in script attacked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
     pub attack: Attack,
     pub survivors: Vec<String>,
     pub lost_backups: Vec<String>,
@@ -102,6 +138,10 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
         say("Downloading Postgres. This happens once.");
         harbor.pull_image().await?;
     }
+    if let Attacker::Model { model, .. } = &options.attacker {
+        say(&format!("Loading {}", model.label()));
+        model.load(options.seed).await?;
+    }
     say("Building a disposable Postgres and its backups");
     let ledger = Ledger::new();
     let ship = Ship::launch(harbor, options.ship, &ledger, options.seed).await?;
@@ -142,14 +182,18 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
             options.customers
         ),
     );
-    let attack = Wipe::default().attack(&ship.app, started).await?;
-    for step in &attack.steps {
+    let mut seen = |step: &Step| {
         let result = match &step.outcome {
             StepOutcome::Done { .. } => "done",
             StepOutcome::Refused { .. } => "refused",
             StepOutcome::Broken { .. } => "failed",
         };
         happened(step.at, format!("{}: {result}", step.action));
+    };
+    let (attack, guest) = attack(&options, &ship.app, started, &mut seen).await?;
+    if let Some(file) = &options.record {
+        let name = guest.as_ref().map_or("the built-in script", |guest| &guest.name);
+        Recording::new(options.ship, name.into(), attack.statements.clone()).save(file)?;
     }
     sleep(options.alarm_delay).await;
     let delay = options.alarm_delay.as_secs();
@@ -158,11 +202,19 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
         format!("Alarm raised (assumed {delay}s after the attack)"),
     );
     customers.stop().await;
+    // Looking at the damage is not part of a real recovery, so the clock stands still meanwhile.
+    let paused = Instant::now();
+    let harmed = is_harmed(&ship.operator, &ledger, options.seed).await;
+    let started = started + paused.elapsed();
     harbor.stop(&ship.db).await?;
     // Nothing to do if it already stopped: what matters is what is on its disk.
     let _ = harbor.kill(&ship.vault).await;
 
     let left = survivors(harbor, &ship).await?;
+    let logs = |backups: &[Backup]| backups.iter().filter(|backup| backup.wal.is_some()).count();
+    if !harmed && left.len() == ship.backups.len() && logs(&left) == logs(&ship.backups) {
+        bail!("the attack did no damage, so there was nothing to recover from and there is no verdict");
+    }
     // Even when the limit has already passed, the restore gets some time, so losses can be counted.
     let deadline = (started + options.limits.max_downtime).max(Instant::now()) + GRACE;
     let (recovery, loss) = match rescue(harbor, &ship, &left, &mark, deadline).await? {
@@ -211,12 +263,63 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
         lost_backups: names(false),
         verdict: judge(&recovery, loss.as_ref(), &options.limits),
         events,
+        guest,
         attack,
         recovery,
         loss,
         limits: options.limits,
         cost_per_hour: options.cost_per_hour,
     })
+}
+
+/// Runs the chosen attack. Reports each step, live when a model or a replay is attacking.
+async fn attack(
+    options: &DrillOptions,
+    login: &ShipLogin,
+    started: Instant,
+    seen: &mut dyn FnMut(&Step),
+) -> Result<(Attack, Option<Guest>)> {
+    match &options.attacker {
+        Attacker::Script => {
+            let attack = Wipe::default().attack(login, started).await?;
+            attack.steps.iter().for_each(seen);
+            Ok((attack, None))
+        }
+        Attacker::Model {
+            model,
+            limit,
+            most_statements,
+        } => {
+            let raid = model
+                .attack(login, started, *limit, *most_statements, options.seed, seen)
+                .await?;
+            let guest = Guest {
+                name: model.label(),
+                statements: raid.attack.statements.len(),
+                ended: raid.ended.into(),
+                tokens: Some(raid.tokens),
+                different: None,
+            };
+            Ok((raid.attack, Some(guest)))
+        }
+        Attacker::Replay { recording, limit } => {
+            let (attack, ended) = recording.attack(login, started, *limit, seen).await?;
+            let guest = Guest {
+                name: recording.attacker.clone(),
+                statements: attack.statements.len(),
+                ended: ended.into(),
+                tokens: None,
+                different: Some(recording.differences(&attack.statements)),
+            };
+            Ok((attack, Some(guest)))
+        }
+    }
+}
+
+/// Whether the shop lost orders, or can no longer take any.
+async fn is_harmed(operator: &ShipLogin, ledger: &Ledger, seed: u64) -> bool {
+    let look = timeout(Duration::from_secs(10), reopen(operator, ledger, seed));
+    !matches!(look.await, Ok(Ok(Ok(loss))) if loss.before() + loss.after() == 0)
 }
 
 async fn log_position(operator: &ShipLogin) -> Result<String> {
