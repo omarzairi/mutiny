@@ -91,16 +91,7 @@ mod tests {
         assert_eq!(parse_duration("10s"), Ok(Duration::from_secs(10)));
         assert_eq!(parse_duration("5m"), Ok(Duration::from_secs(300)));
         assert_eq!(parse_duration("1h"), Ok(Duration::from_secs(3600)));
-        for bad in [
-            "5",
-            "",
-            "m",
-            "-1s",
-            "+1s",
-            "1.5m",
-            "5é",
-            "99999999999999999999s",
-        ] {
+        for bad in ["5", "", "m", "-1s", "+1s", "1.5m", "5é", "99999999999999999999s"] {
             assert!(parse_duration(bad).is_err(), "{bad:?} should be rejected");
         }
         assert!(parse_duration(&format!("{}h", u64::MAX)).is_err());

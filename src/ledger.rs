@@ -69,16 +69,8 @@ impl Ledger {
 
     fn write(&self, order: Order, state: State) {
         let mut book = self.book();
-        let phase = if book.marked {
-            Phase::After
-        } else {
-            Phase::Before
-        };
-        book.entries.push(Entry {
-            order,
-            state,
-            phase,
-        });
+        let phase = if book.marked { Phase::After } else { Phase::Before };
+        book.entries.push(Entry { order, state, phase });
     }
 
     fn book(&self) -> MutexGuard<'_, Book> {
@@ -102,11 +94,7 @@ mod tests {
         ledger.clone().mark();
         ledger.confirm(order());
         ledger.unknown(order());
-        let seen: Vec<_> = ledger
-            .entries()
-            .iter()
-            .map(|e| (e.state, e.phase))
-            .collect();
+        let seen: Vec<_> = ledger.entries().iter().map(|e| (e.state, e.phase)).collect();
         assert_eq!(
             seen,
             [

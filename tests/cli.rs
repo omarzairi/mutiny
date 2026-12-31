@@ -21,10 +21,7 @@ fn bad_options_are_rejected_before_anything_starts() {
             "{args:?}"
         );
     }
-    assert_eq!(
-        mutiny(&["run", "--cost-per-hour=-1"]).status.code(),
-        Some(2)
-    );
+    assert_eq!(mutiny(&["run", "--cost-per-hour=-1"]).status.code(), Some(2));
 }
 
 #[test]

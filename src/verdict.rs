@@ -105,10 +105,7 @@ pub fn judge(recovery: &Recovery, loss: Option<&Loss>, limits: &Limits) -> Verdi
         if loss.before() > 0 {
             failures.push(Failure::LostBefore(loss.before()));
         }
-        if limits
-            .max_lost_after
-            .is_some_and(|limit| loss.after() > limit)
-        {
+        if limits.max_lost_after.is_some_and(|limit| loss.after() > limit) {
             failures.push(Failure::LostAfter(loss.after()));
         }
     }
