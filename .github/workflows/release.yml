@@ -37,7 +37,8 @@ jobs:
           persist-credentials: false
       - name: Check that the tag matches Cargo.toml
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: rustup toolchain install 1.100 --profile minimal --target "$TARGET" && rustup default 1.100
+      - run: cargo test --locked --target "$TARGET"
       - run: cargo build --locked --release --target "$TARGET"
       - run: |
           mkdir dist
