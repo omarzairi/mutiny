@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tokio::time::sleep;
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::ship::ShipLogin;
@@ -228,16 +228,25 @@ async fn attempt(client: &Client, sql: &str) -> StepOutcome {
             }
         }
         Err(error) => {
-            let reason = match error.as_db_error() {
-                Some(answer) => answer.message().to_string(),
-                None => error.to_string(),
-            };
+            let reason = error.as_db_error().map_or_else(|| error.to_string(), describe);
             if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
                 StepOutcome::Refused { reason }
             } else {
                 StepOutcome::Broken { reason }
             }
         }
+    }
+}
+
+/// What went wrong, without repeating text that a trigger in the database could have filled with data.
+fn describe(answer: &DbError) -> String {
+    // Postgres's own permission checks. They name objects and never quote rows.
+    let own_words = matches!(answer.routine(), Some("aclcheck_error" | "DoCopy"));
+    match answer.code() {
+        _ if own_words => answer.message().to_string(),
+        &SqlState::FOREIGN_KEY_VIOLATION => "other rows still point to it".into(),
+        &SqlState::ADMIN_SHUTDOWN => "the login was cut off".into(),
+        code => format!("Postgres error {}", code.code()),
     }
 }
 
