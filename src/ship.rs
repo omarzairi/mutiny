@@ -15,6 +15,9 @@ use crate::ledger::Ledger;
 
 /// Where the database's own volume is mounted. Postgres keeps its files in `pgdata` inside it.
 pub(crate) const DISK: &str = "/var/lib/postgresql/data";
+/// Room for every customer. A restored copy needs it too: Postgres refuses to replay the change log with
+/// a lower limit than the original had.
+pub(crate) const CONNECTIONS: [&str; 2] = ["-c", "max_connections=250"];
 pub(crate) const PGDATA: &str = "/var/lib/postgresql/data/pgdata";
 const OPERATOR: &str = "postgres";
 const APP: &str = "app";
@@ -103,10 +106,10 @@ impl Ship {
 
         let archive = format!("mkdir -p {DISK}/backups/wal && cp %p {DISK}/backups/wal/%f");
         let archive = format!("archive_command={archive}");
-        let args = match kind {
-            ShipKind::Leaky => vec!["-c", "archive_mode=on", "-c", &archive],
-            ShipKind::Sealed => vec![],
-        };
+        let mut args = CONNECTIONS.to_vec();
+        if kind == ShipKind::Leaky {
+            args.extend(["-c", "archive_mode=on", "-c", &archive]);
+        }
         let db = ContainerSpec {
             role: "db",
             volumes: vec![(&disk, DISK, Access::ReadWrite)],

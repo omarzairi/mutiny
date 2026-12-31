@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use tokio::time::sleep;
 
 use crate::harbor::{Access, ContainerSpec, Harbor};
-use crate::ship::{Backup, DISK, PGDATA, Ship, ShipKind, ShipLogin};
+use crate::ship::{Backup, CONNECTIONS, DISK, PGDATA, Ship, ShipKind, ShipLogin};
 
 #[derive(Debug)]
 pub enum Rescue {
@@ -162,6 +162,7 @@ async fn restore(
         role: &role,
         volumes: vec![(&disk, DISK, Access::ReadWrite)],
         env: vec![("PGDATA", PGDATA)],
+        args: CONNECTIONS.to_vec(),
         publish: true,
         network: true,
         ..ContainerSpec::default()
