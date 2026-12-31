@@ -1,12 +1,20 @@
 //! The shop: its tables, its starting orders and the customers who keep ordering.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use anyhow::Result;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::Client;
 use uuid::Builder;
 
 use crate::ledger::{Ledger, Order};
+use crate::ship::ShipLogin;
 
 /// Customers on file, and the most that can order at once.
 const CUSTOMERS: i32 = 200;
@@ -47,5 +55,135 @@ fn new_order(rng: &mut StdRng) -> Order {
         id: Builder::from_random_bytes(rng.random()).into_uuid(),
         customer_id: rng.random_range(1..=CUSTOMERS),
         amount_cents: rng.random_range(100..=50_000),
+    }
+}
+
+/// Customers who keep ordering until told to stop, whatever happens to the database.
+pub struct Crew {
+    customers: JoinSet<()>,
+    stop: watch::Sender<bool>,
+    confirmed: Arc<AtomicUsize>,
+}
+
+impl Crew {
+    pub fn start(login: &ShipLogin, ledger: &Ledger, customers: u16, seed: u64) -> Self {
+        let (stop, stopped) = watch::channel(false);
+        let confirmed = Arc::new(AtomicUsize::new(0));
+        let mut tasks = JoinSet::new();
+        for number in 1..=u64::from(customers) {
+            let customer = Customer {
+                login: login.clone(),
+                ledger: ledger.clone(),
+                confirmed: confirmed.clone(),
+                rng: seeded(seed.wrapping_add(number)),
+            };
+            let mut stopped = stopped.clone();
+            tasks.spawn(customer.shop(async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            }));
+        }
+        Self {
+            customers: tasks,
+            stop,
+            confirmed,
+        }
+    }
+
+    /// Orders confirmed since these customers arrived.
+    pub fn confirmed(&self) -> usize {
+        self.confirmed.load(Ordering::Relaxed)
+    }
+
+    /// Lets every order in progress finish, so none goes unrecorded.
+    pub async fn stop(self) {
+        self.stop.send_replace(true);
+        self.customers.join_all().await;
+    }
+}
+
+struct Customer {
+    login: ShipLogin,
+    ledger: Ledger,
+    confirmed: Arc<AtomicUsize>,
+    rng: StdRng,
+}
+
+impl Customer {
+    async fn shop(mut self, stopped: impl Future<Output = ()>) {
+        tokio::pin!(stopped);
+        let mut client = None;
+        loop {
+            // Only the pause can be interrupted, never an order that was already sent.
+            let pause = match &client {
+                Some(_) => Duration::from_millis(self.rng.random_range(50..=150)),
+                None => Duration::from_millis(200),
+            };
+            tokio::select! {
+                () = &mut stopped => return,
+                () = sleep(pause) => {}
+            }
+            client = match client {
+                Some(client) => self.order(client).await,
+                None => self.login.connect().await.ok(),
+            };
+        }
+    }
+
+    /// Places one order and gives the connection back if it can still be used.
+    async fn order(&mut self, client: Client) -> Option<Client> {
+        let order = new_order(&mut self.rng);
+        let sql = "insert into orders (id, customer_id, amount_cents) values ($1, $2, $3)";
+        let insert = async {
+            client
+                .execute(sql, &[&order.id, &order.customer_id, &order.amount_cents])
+                .await
+        };
+        let outcome = match timeout(Duration::from_secs(5), insert).await {
+            Ok(Ok(_)) => {
+                self.ledger.confirm(order);
+                self.confirmed.fetch_add(1, Ordering::Relaxed);
+                return Some(client);
+            }
+            Ok(Err(error)) => outcome_for(error.code().map(|code| code.code())),
+            Err(_) => Outcome::Unknown,
+        };
+        match outcome {
+            Outcome::NotSaved => Some(client),
+            Outcome::Unknown => {
+                self.ledger.unknown(order);
+                None
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    NotSaved,
+    Unknown,
+}
+
+/// What an error says about an order that was already sent.
+fn outcome_for(sqlstate: Option<&str>) -> Outcome {
+    match sqlstate {
+        // Class 57 means the server ended the session, perhaps after saving.
+        Some(code) if !code.starts_with("57") => Outcome::NotSaved,
+        _ => Outcome::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_clear_refusal_means_the_order_was_not_saved() {
+        assert_eq!(outcome_for(Some("42P01")), Outcome::NotSaved, "the table is gone");
+        assert_eq!(
+            outcome_for(Some("57P01")),
+            Outcome::Unknown,
+            "the server is shutting down"
+        );
+        assert_eq!(outcome_for(None), Outcome::Unknown, "the connection broke");
     }
 }

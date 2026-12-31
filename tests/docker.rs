@@ -1,9 +1,11 @@
 //! Real drills against real containers. Run with `cargo test --test docker -- --ignored`.
 
 use std::process::Command;
+use std::time::Duration;
 
+use mutiny::crew::Crew;
 use mutiny::harbor::{Access, ContainerSpec, Harbor};
-use mutiny::ledger::Ledger;
+use mutiny::ledger::{Ledger, State};
 use mutiny::ship::{Ship, ShipKind};
 use tokio_postgres::Client;
 
@@ -128,5 +130,29 @@ async fn sealed_ship_is_ready() {
     let operator = ship.operator.connect().await.unwrap();
     let streaming = "select count(*) from pg_stat_replication where application_name = 'pg_receivewal'";
     assert_eq!(number(&operator, streaming).await, 1);
+    harbor.sink().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn customers_and_database_agree() {
+    let (harbor, ledger) = (Harbor::open().await.unwrap(), Ledger::new());
+    let ship = Ship::launch(&harbor, ShipKind::Sealed, &ledger, 1).await.unwrap();
+    let crew = Crew::start(&ship.app, &ledger, 5, 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(crew.confirmed() > 20);
+    crew.stop().await;
+    let app = ship.app.connect().await.unwrap();
+    let entries = ledger.entries();
+    assert_eq!(
+        number(&app, "select count(*) from orders").await as usize,
+        entries.len()
+    );
+    for entry in &entries[2000..] {
+        assert_eq!(entry.state, State::Confirmed);
+        let sql = "select amount_cents from orders where id = $1";
+        let row = app.query_one(sql, &[&entry.order.id]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), entry.order.amount_cents);
+    }
     harbor.sink().await.unwrap();
 }
