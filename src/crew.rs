@@ -1,5 +1,6 @@
 //! The shop: its tables, its starting orders and the customers who keep ordering.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -10,8 +11,8 @@ use rand::{RngExt, SeedableRng};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
-use tokio_postgres::Client;
-use uuid::Builder;
+use tokio_postgres::{Client, Row};
+use uuid::{Builder, Uuid};
 
 use crate::ledger::{Ledger, Order};
 use crate::ship::ShipLogin;
@@ -44,6 +45,32 @@ pub async fn load(client: &Client, ledger: &Ledger, count: usize, rng: &mut StdR
     client.execute(sql, &[&ids, &customers, &amounts]).await?;
     orders.into_iter().for_each(|order| ledger.confirm(order));
     Ok(())
+}
+
+/// Every order in the database.
+pub async fn read_orders(client: &Client) -> Result<HashMap<Uuid, Order>, tokio_postgres::Error> {
+    let rows = client
+        .query("select id, customer_id, amount_cents from orders", &[])
+        .await?;
+    let order = |row: &Row| Order {
+        id: row.get(0),
+        customer_id: row.get(1),
+        amount_cents: row.get(2),
+    };
+    Ok(rows.iter().map(order).map(|order| (order.id, order)).collect())
+}
+
+/// Proves the shop is open again.
+pub async fn place_order(client: &Client, rng: &mut StdRng) -> Result<(), tokio_postgres::Error> {
+    insert(client, &new_order(rng)).await
+}
+
+async fn insert(client: &Client, order: &Order) -> Result<(), tokio_postgres::Error> {
+    let sql = "insert into orders (id, customer_id, amount_cents) values ($1, $2, $3)";
+    client
+        .execute(sql, &[&order.id, &order.customer_id, &order.amount_cents])
+        .await
+        .map(drop)
 }
 
 pub fn seeded(seed: u64) -> StdRng {
@@ -132,14 +159,8 @@ impl Customer {
     /// Places one order and gives the connection back if it can still be used.
     async fn order(&mut self, client: Client) -> Option<Client> {
         let order = new_order(&mut self.rng);
-        let sql = "insert into orders (id, customer_id, amount_cents) values ($1, $2, $3)";
-        let insert = async {
-            client
-                .execute(sql, &[&order.id, &order.customer_id, &order.amount_cents])
-                .await
-        };
-        let outcome = match timeout(Duration::from_secs(5), insert).await {
-            Ok(Ok(_)) => {
+        let outcome = match timeout(Duration::from_secs(5), insert(&client, &order)).await {
+            Ok(Ok(())) => {
                 self.ledger.confirm(order);
                 self.confirmed.fetch_add(1, Ordering::Relaxed);
                 return Some(client);

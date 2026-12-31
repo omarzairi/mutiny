@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::ledger::{Entry, Order, Phase, State};
@@ -49,8 +49,14 @@ pub fn compare(entries: &[Entry], database: &HashMap<Uuid, Order>) -> Loss {
     loss
 }
 
+/// Writes durations as plain seconds, such as 101.25.
+pub(crate) fn seconds<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(duration.as_millis() as f64 / 1000.0)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Limits {
+    #[serde(serialize_with = "seconds")]
     pub max_downtime: Duration,
     pub max_lost_after: Option<usize>,
 }
@@ -61,6 +67,7 @@ pub struct Limits {
 pub enum Recovery {
     Restored {
         backup: String,
+        #[serde(serialize_with = "seconds")]
         downtime: Duration,
         reached_mark: bool,
     },

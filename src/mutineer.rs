@@ -24,6 +24,7 @@ pub struct Attack {
 #[derive(Clone, Debug, Serialize)]
 pub struct Step {
     /// Time since the attack began.
+    #[serde(serialize_with = "crate::verdict::seconds")]
     pub at: Duration,
     pub action: String,
     pub outcome: StepOutcome,

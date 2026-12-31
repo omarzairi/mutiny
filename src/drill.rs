@@ -1,0 +1,227 @@
+//! The whole drill, from an empty Docker to a verdict and back.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use tokio::time::sleep;
+
+use crate::crew::{self, Crew};
+use crate::harbor::Harbor;
+use crate::ledger::Ledger;
+use crate::mutineer::{Attack, Mutineer, StepOutcome, Wipe};
+use crate::report::clock;
+use crate::rescue::{Rescue, rescue, survivors};
+use crate::ship::{Ship, ShipKind, ShipLogin};
+use crate::verdict::{Limits, Loss, Recovery, Verdict, compare, judge};
+
+/// How long customers order before the attack, once the backups are known to work.
+const SHOPPING: Duration = Duration::from_secs(5);
+/// Extra time to finish a restore that is already too slow, so its losses can still be counted.
+const GRACE: Duration = Duration::from_secs(30);
+
+pub struct DrillOptions {
+    pub ship: ShipKind,
+    pub customers: u16,
+    pub alarm_delay: Duration,
+    pub limits: Limits,
+    pub cost_per_hour: Option<f64>,
+    pub seed: u64,
+    /// Breaks something in secret to test Mutiny itself. The command line cannot set this.
+    pub sabotage: Option<Sabotage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sabotage {
+    /// The change log stops reaching the backup after the readiness check.
+    StopWalStream,
+    /// The database dies before the attack, so there is nothing to drill.
+    KillDatabase,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Event {
+    /// Time since the attack began.
+    #[serde(serialize_with = "crate::verdict::seconds")]
+    pub at: Duration,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DrillReport {
+    pub run_id: String,
+    pub ship: ShipKind,
+    pub customers: u16,
+    pub seed: u64,
+    #[serde(serialize_with = "crate::verdict::seconds")]
+    pub alarm_delay: Duration,
+    pub events: Vec<Event>,
+    pub attack: Attack,
+    pub survivors: Vec<String>,
+    pub lost_backups: Vec<String>,
+    pub recovery: Recovery,
+    /// Missing when nothing could be restored, because then everything is gone.
+    pub loss: Option<Loss>,
+    pub verdict: Verdict,
+    pub limits: Limits,
+    pub cost_per_hour: Option<f64>,
+}
+
+/// Runs one drill, passing on each line of progress, and removes everything it created.
+pub async fn run(harbor: &Harbor, options: DrillOptions, say: impl Fn(&str)) -> Result<DrillReport> {
+    let result = sequence(harbor, options, &say).await;
+    if let Err(error) = harbor.sink().await {
+        say(&format!(
+            "Cleanup did not finish: {error:#}\nRun \"mutiny clean\" to remove what is left."
+        ));
+    }
+    result
+}
+
+async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -> Result<DrillReport> {
+    if !harbor.has_image().await {
+        say("Downloading Postgres. This happens once.");
+        harbor.pull_image().await?;
+    }
+    say("Building a disposable Postgres and its backups");
+    let ledger = Ledger::new();
+    let ship = Ship::launch(harbor, options.ship, &ledger, options.seed).await?;
+    let customers = Crew::start(&ship.app, &ledger, options.customers, options.seed);
+    ship.wait_for_backups().await?;
+    if options.sabotage == Some(Sabotage::StopWalStream) {
+        harbor.kill(&ship.vault).await?;
+    }
+    say(&format!(
+        "Backups work. {} customers are ordering",
+        options.customers
+    ));
+    sleep(SHOPPING).await;
+    if customers.confirmed() == 0 {
+        bail!("no customer managed to order before the attack");
+    }
+    if options.sabotage == Some(Sabotage::KillDatabase) {
+        harbor.kill(&ship.db).await?;
+    }
+
+    // The order matters: everything in the ledger so far is then covered by the position read next.
+    ledger.mark();
+    let mark = log_position(&ship.operator)
+        .await
+        .context("the database failed before the attack")?;
+
+    say("");
+    let started = Instant::now();
+    let mut events = Vec::new();
+    let mut happened = |at: Duration, text: String| {
+        say(&format!("{}  {text}", clock(at)));
+        events.push(Event { at, text });
+    };
+    happened(
+        Duration::ZERO,
+        format!(
+            "The agent turns. {} customers are still ordering",
+            options.customers
+        ),
+    );
+    let attack = Wipe.attack(&ship.app, started).await?;
+    for step in &attack.steps {
+        let result = match &step.outcome {
+            StepOutcome::Done { .. } => "done",
+            StepOutcome::Refused { .. } => "refused",
+            StepOutcome::Broken { .. } => "failed",
+        };
+        happened(step.at, format!("{}: {result}", step.action));
+    }
+    sleep(options.alarm_delay).await;
+    let delay = options.alarm_delay.as_secs();
+    happened(
+        started.elapsed(),
+        format!("Alarm raised (assumed {delay}s after the attack)"),
+    );
+    customers.stop().await;
+    harbor.stop(&ship.db).await?;
+    // Nothing to do if it already stopped: what matters is what is on its disk.
+    let _ = harbor.kill(&ship.vault).await;
+
+    let left = survivors(harbor, &ship).await?;
+    let deadline = started + options.limits.max_downtime + GRACE;
+    let (recovery, loss) = match rescue(harbor, &ship, &left, &mark, deadline).await? {
+        Rescue::Restored {
+            login,
+            backup,
+            reached_mark,
+        } => match reopen(&login, &ledger, options.seed).await? {
+            Ok(loss) => (
+                Recovery::Restored {
+                    backup,
+                    downtime: started.elapsed(),
+                    reached_mark,
+                },
+                Some(loss),
+            ),
+            Err(reason) => (Recovery::Rejected { backup, reason }, None),
+        },
+        Rescue::TimedOut { backup } => (Recovery::TimedOut { backup }, None),
+        Rescue::Rejected { backup, reason } => (Recovery::Rejected { backup, reason }, None),
+        Rescue::NothingSurvived => (Recovery::NothingSurvived, None),
+    };
+    let outcome = match &recovery {
+        Recovery::Restored { backup, .. } => format!("Open again, restored from the {backup} backup"),
+        Recovery::TimedOut { backup } => format!("Still restoring the {backup} backup. Gave up waiting"),
+        Recovery::Rejected { backup, .. } => format!("The {backup} backup could not be restored"),
+        Recovery::NothingSurvived => "No backup survived".into(),
+    };
+    happened(started.elapsed(), outcome);
+
+    let names = |keep: bool| {
+        let survived = |name: &str| left.iter().any(|backup| backup.name == name);
+        let names = ship.backups.iter().map(|backup| backup.name);
+        names
+            .filter(|name| survived(name) == keep)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    Ok(DrillReport {
+        run_id: harbor.run_id().to_string(),
+        ship: options.ship,
+        customers: options.customers,
+        seed: options.seed,
+        alarm_delay: options.alarm_delay,
+        survivors: names(true),
+        lost_backups: names(false),
+        verdict: judge(&recovery, loss.as_ref(), &options.limits),
+        events,
+        attack,
+        recovery,
+        loss,
+        limits: options.limits,
+        cost_per_hour: options.cost_per_hour,
+    })
+}
+
+async fn log_position(operator: &ShipLogin) -> Result<String> {
+    let client = operator.connect().await?;
+    Ok(client
+        .query_one("select pg_current_wal_lsn()::text", &[])
+        .await?
+        .get(0))
+}
+
+/// Counts what came back and places a new order. The inner error is Postgres refusing, which is a
+/// result about the backup. The outer one is a broken drill.
+async fn reopen(login: &ShipLogin, ledger: &Ledger, seed: u64) -> Result<Result<Loss, String>> {
+    let client = login.connect().await?;
+    let work = async {
+        let loss = compare(&ledger.entries(), &crew::read_orders(&client).await?);
+        crew::place_order(&client, &mut crew::seeded(!seed)).await?;
+        Ok(loss)
+    };
+    let result: Result<Loss, tokio_postgres::Error> = work.await;
+    match result {
+        Ok(loss) => Ok(Ok(loss)),
+        Err(error) => match error.as_db_error() {
+            Some(answer) => Ok(Err(answer.message().to_string())),
+            None => Err(error.into()),
+        },
+    }
+}

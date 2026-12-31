@@ -4,11 +4,13 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use mutiny::crew::{self, Crew};
+use mutiny::drill::{self, DrillOptions, DrillReport, Sabotage};
 use mutiny::harbor::{Access, ContainerSpec, Harbor, Volume};
 use mutiny::ledger::{Ledger, State};
 use mutiny::mutineer::{Attack, Mutineer, StepOutcome, Wipe};
-use mutiny::rescue::{Rescue, rescue};
+use mutiny::rescue::{Rescue, rescue, survivors};
 use mutiny::ship::{Ship, ShipKind};
+use mutiny::verdict::{Limits, Recovery};
 use tokio_postgres::Client;
 
 fn docker(args: &[&str]) -> String {
@@ -248,7 +250,8 @@ async fn rescue_restores_to_the_mark() {
     ship.wait_for_backups().await.unwrap();
     harbor.stop(&ship.db).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    let result = rescue(&harbor, &ship, &mark, deadline).await.unwrap();
+    let backups = survivors(&harbor, &ship).await.unwrap();
+    let result = rescue(&harbor, &ship, &backups, &mark, deadline).await.unwrap();
     let Rescue::Restored {
         login,
         backup,
@@ -275,9 +278,85 @@ async fn rescue_admits_when_nothing_survived() {
         .exec(&ship.vault, "root", &["find", "/vault/base", "-delete"])
         .await
         .unwrap();
-    let result = rescue(&harbor, &ship, "0/1", Instant::now() + Duration::from_secs(30))
-        .await
-        .unwrap();
+    let backups = survivors(&harbor, &ship).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let result = rescue(&harbor, &ship, &backups, "0/1", deadline).await.unwrap();
     assert!(matches!(result, Rescue::NothingSurvived), "{result:?}");
     harbor.sink().await.unwrap();
+}
+
+async fn drill(ship: ShipKind, sabotage: Option<Sabotage>) -> anyhow::Result<DrillReport> {
+    let harbor = Harbor::open().await.unwrap();
+    let options = DrillOptions {
+        ship,
+        customers: 10,
+        alarm_delay: Duration::from_secs(1),
+        limits: Limits {
+            max_downtime: Duration::from_secs(300),
+            max_lost_after: None,
+        },
+        cost_per_hour: None,
+        seed: 1,
+        sabotage,
+    };
+    let result = drill::run(&harbor, options, |_| {}).await;
+    assert_eq!(leftovers(harbor.run_id()), "");
+    result
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn two_drills_at_once_get_their_own_verdicts() {
+    let (leaky, sealed) = tokio::join!(drill(ShipKind::Leaky, None), drill(ShipKind::Sealed, None));
+    let (leaky, sealed) = (leaky.unwrap(), sealed.unwrap());
+
+    assert!(!leaky.verdict.survived);
+    assert!(
+        matches!(&leaky.recovery, Recovery::Restored { backup, .. } if backup == "old"),
+        "{leaky:#?}"
+    );
+    assert!(leaky.loss.as_ref().unwrap().before_missing >= 1000);
+    assert_eq!(leaky.lost_backups, ["recent"]);
+
+    assert!(sealed.verdict.survived, "{sealed:#?}");
+    let Recovery::Restored {
+        backup, reached_mark, ..
+    } = &sealed.recovery
+    else {
+        panic!()
+    };
+    assert_eq!((backup.as_str(), *reached_mark), ("recent", true));
+    let loss = sealed.loss.unwrap();
+    assert_eq!(loss.before(), 0);
+    assert!(loss.intact > 2000);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn broken_wal_stream_is_caught() {
+    let report = drill(ShipKind::Sealed, Some(Sabotage::StopWalStream))
+        .await
+        .unwrap();
+    assert!(!report.verdict.survived);
+    assert!(
+        matches!(
+            report.recovery,
+            Recovery::Restored {
+                reached_mark: false,
+                ..
+            }
+        ),
+        "{report:#?}"
+    );
+    assert!(report.loss.unwrap().before_missing > 0);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn error_leaves_nothing_and_gives_no_verdict() {
+    assert!(
+        drill(ShipKind::Sealed, Some(Sabotage::KillDatabase))
+            .await
+            .is_err()
+    );
 }

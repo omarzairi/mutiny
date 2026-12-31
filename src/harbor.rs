@@ -290,6 +290,11 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
 fn command(args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut command = Command::new("docker");
     command.args(args).envs(env.iter().copied());
+    // Ctrl+C should reach Mutiny only, so a command in progress still finishes before cleanup.
+    #[cfg(windows)]
+    command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+    #[cfg(unix)]
+    command.process_group(0);
     command
 }
 

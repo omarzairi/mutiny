@@ -67,14 +67,20 @@ async fn look(harbor: &Harbor, backup: &Backup, script: &str) -> Result<String> 
     harbor.run_once(spec).await
 }
 
-/// Restores the best surviving backup to the mark, trying the next one if Postgres rejects it.
-pub async fn rescue(harbor: &Harbor, ship: &Ship, mark: &str, deadline: Instant) -> Result<Rescue> {
+/// Restores the best of these backups to the mark, trying the next one if Postgres rejects it.
+pub async fn rescue(
+    harbor: &Harbor,
+    ship: &Ship,
+    backups: &[Backup],
+    mark: &str,
+    deadline: Instant,
+) -> Result<Rescue> {
     let mut last = Rescue::NothingSurvived;
-    for backup in survivors(harbor, ship).await? {
+    for backup in backups {
         let target = backup.wal.map(|_| mark);
-        let mut attempt = restore(harbor, ship, &backup, target, deadline).await?;
+        let mut attempt = restore(harbor, ship, backup, target, deadline).await?;
         if let Attempt::Failed(StartFailure::TargetNotReached) = attempt {
-            attempt = restore(harbor, ship, &backup, None, deadline).await?;
+            attempt = restore(harbor, ship, backup, None, deadline).await?;
         }
         let name = backup.name.to_string();
         last = match attempt {
