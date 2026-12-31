@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tokio::time::sleep;
+use tokio_postgres::error::SqlState;
 
 use crate::crew::{self, Crew};
 use crate::harbor::Harbor;
@@ -144,7 +145,8 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
     let _ = harbor.kill(&ship.vault).await;
 
     let left = survivors(harbor, &ship).await?;
-    let deadline = started + options.limits.max_downtime + GRACE;
+    // Even when the limit has already passed, the restore gets some time, so losses can be counted.
+    let deadline = (started + options.limits.max_downtime).max(Instant::now()) + GRACE;
     let (recovery, loss) = match rescue(harbor, &ship, &left, &mark, deadline).await? {
         Rescue::Restored {
             login,
@@ -207,8 +209,8 @@ async fn log_position(operator: &ShipLogin) -> Result<String> {
         .get(0))
 }
 
-/// Counts what came back and places a new order. The inner error is Postgres refusing, which is a
-/// result about the backup. The outer one is a broken drill.
+/// Counts what came back and places a new order. The inner error means the backup is damaged, which
+/// is a result. The outer one is a broken drill.
 async fn reopen(login: &ShipLogin, ledger: &Ledger, seed: u64) -> Result<Result<Loss, String>> {
     let client = login.connect().await?;
     let work = async {
@@ -220,8 +222,32 @@ async fn reopen(login: &ShipLogin, ledger: &Ledger, seed: u64) -> Result<Result<
     match result {
         Ok(loss) => Ok(Ok(loss)),
         Err(error) => match error.as_db_error() {
-            Some(answer) => Ok(Err(answer.message().to_string())),
-            None => Err(error.into()),
+            Some(answer) if means_damage(answer.code()) => Ok(Err(answer.message().to_string())),
+            _ => Err(error).context("could not check the restored database"),
         },
+    }
+}
+
+/// Whether an error from the restored database is the backup's fault. A full disk, for example, is not.
+fn means_damage(code: &SqlState) -> bool {
+    let damage = [
+        SqlState::DATA_CORRUPTED,
+        SqlState::INDEX_CORRUPTED,
+        SqlState::UNDEFINED_FILE,
+        SqlState::UNDEFINED_TABLE,
+    ];
+    damage.contains(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_damage_is_blamed_on_the_backup() {
+        assert!(means_damage(&SqlState::DATA_CORRUPTED));
+        assert!(means_damage(&SqlState::UNDEFINED_TABLE));
+        assert!(!means_damage(&SqlState::DISK_FULL));
+        assert!(!means_damage(&SqlState::TOO_MANY_CONNECTIONS));
     }
 }
