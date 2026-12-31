@@ -16,7 +16,8 @@ use uuid::Uuid;
 pub const IMAGE: &str =
     "postgres:17-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8";
 
-const LABEL: &str = "mutiny=1";
+const LABEL: &str = "io.github.omarzairi.mutiny=1";
+const RUN_LABEL: &str = "io.github.omarzairi.mutiny.run";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
@@ -185,7 +186,7 @@ impl Harbor {
     }
 
     fn run_label(&self) -> String {
-        format!("mutiny.run={}", self.run)
+        format!("{RUN_LABEL}={}", self.run)
     }
 
     async fn run_container(&self, spec: &ContainerSpec<'_>, mode: &str) -> Result<String> {
@@ -259,7 +260,7 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let mut add = |words: &[&str]| args.extend(words.iter().map(|word| word.to_string()));
     add(&["run", mode, "--name", &format!("mutiny-{run}-{}", spec.role)]);
-    add(&["--label", LABEL, "--label", &format!("mutiny.run={run}")]);
+    add(&["--label", LABEL, "--label", &format!("{RUN_LABEL}={run}")]);
     let network = if spec.network {
         format!("mutiny-{run}-net")
     } else {
@@ -324,6 +325,7 @@ fn explain_missing(error: &std::io::Error) -> anyhow::Error {
 fn explain_failure(action: &str, stderr: &str) -> anyhow::Error {
     let not_running = [
         "Cannot connect to the Docker daemon",
+        "failed to connect to the docker API",
         "error during connect",
         "docker_engine",
     ];
@@ -372,7 +374,7 @@ mod tests {
             "-d",
         );
         let text = args.join(" ");
-        assert!(text.starts_with("run -d --name mutiny-abc-db --label mutiny=1 --label mutiny.run=abc "));
+        assert!(text.starts_with("run -d --name mutiny-abc-db --label io.github.omarzairi.mutiny=1 --label io.github.omarzairi.mutiny.run=abc "));
         assert!(text.contains(" -v mutiny-abc-db:/data:ro "));
         assert!(text.contains(" -p 127.0.0.1::5432 "));
         assert!(text.contains(" -e PGPASSWORD "));
@@ -396,6 +398,7 @@ mod tests {
         for stderr in [
             "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
             "error during connect: open //./pipe/docker_engine: The system cannot find the file specified.",
+            "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct",
         ] {
             let message = explain_failure("version", stderr).to_string();
             assert_eq!(
