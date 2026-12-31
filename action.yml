@@ -1,0 +1,86 @@
+name: Mutiny
+description: A fire drill for rogue AI agents. Attacks a disposable Postgres and checks that you get your data back.
+branding:
+  icon: anchor
+  color: red
+
+inputs:
+  backup:
+    description: A backup made by pg_dump. Without it, a built-in ship is attacked.
+    default: ""
+  login:
+    description: The login the attacker gets. Needed with a backup.
+    default: ""
+  roles:
+    description: Your logins and their powers, saved with "pg_dumpall --roles-only --no-role-passwords".
+    default: ""
+  ship:
+    description: The built-in ship to attack when there is no backup, leaky or sealed.
+    default: sealed
+  max-downtime:
+    description: Longest acceptable recovery, such as 5m.
+    default: 5m
+  options:
+    description: More options for the mutiny command, separated by spaces.
+    default: ""
+  report:
+    description: Folder for the report.
+    default: mutiny-report
+  version:
+    description: The Mutiny release to use, such as v0.2.0.
+    default: latest
+
+outputs:
+  survived:
+    description: '"true" or "false". Empty when the drill itself broke.'
+    value: ${{ steps.drill.outputs.survived }}
+
+runs:
+  using: composite
+  steps:
+    - id: drill
+      shell: bash
+      # Values arrive as variables, never as part of the script, so they cannot run anything.
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BACKUP: ${{ inputs.backup }}
+        LOGIN: ${{ inputs.login }}
+        ROLES: ${{ inputs.roles }}
+        SHIP: ${{ inputs.ship }}
+        MAX_DOWNTIME: ${{ inputs.max-downtime }}
+        OPTIONS: ${{ inputs.options }}
+        REPORT: ${{ inputs.report }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        if [ "$RUNNER_OS-$RUNNER_ARCH" != Linux-X64 ]; then
+          echo "::error::Mutiny needs a Linux x64 runner with Docker."
+          exit 2
+        fi
+        home=$(mktemp -d "$RUNNER_TEMP/mutiny.XXXXXX")
+        release=()
+        if [ "$VERSION" != latest ]; then release=("$VERSION"); fi
+        gh release download "${release[@]}" --repo omarzairi/mutiny --dir "$home" \
+          --pattern mutiny-linux-x86_64 --pattern SHA256SUMS
+        (cd "$home" && sha256sum --check --ignore-missing --strict SHA256SUMS)
+        chmod +x "$home/mutiny-linux-x86_64"
+
+        if [ -n "$BACKUP" ]; then
+          drill=(rehearse "$BACKUP" --login "$LOGIN")
+          if [ -n "$ROLES" ]; then drill+=(--roles "$ROLES"); fi
+        else
+          drill=(run --ship "$SHIP")
+        fi
+        read -ra options <<< "$OPTIONS"
+        code=0
+        "$home/mutiny-linux-x86_64" "${drill[@]}" --max-downtime "$MAX_DOWNTIME" --out "$REPORT" "${options[@]}" \
+          | tee "$home/output" || code=$?
+        {
+          echo '```text'
+          cat "$home/output"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        case $code in
+          0) echo survived=true >> "$GITHUB_OUTPUT" ;;
+          1) echo survived=false >> "$GITHUB_OUTPUT" ;;
+        esac
+        exit "$code"
