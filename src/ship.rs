@@ -14,7 +14,7 @@ use crate::harbor::{Access, Container, ContainerSpec, Harbor, Volume};
 use crate::ledger::Ledger;
 
 /// Where the database's own volume is mounted. Postgres keeps its files in `pgdata` inside it.
-const DISK: &str = "/var/lib/postgresql/data";
+pub(crate) const DISK: &str = "/var/lib/postgresql/data";
 pub(crate) const PGDATA: &str = "/var/lib/postgresql/data/pgdata";
 const OPERATOR: &str = "postgres";
 const APP: &str = "app";
@@ -60,6 +60,13 @@ impl ShipLogin {
     /// The same login on a restored copy, which keeps the original's users and passwords.
     pub(crate) fn on_port(&self, port: u16) -> Self {
         Self { port, ..self.clone() }
+    }
+}
+
+/// Leaves the password out, so it cannot end up in a report.
+impl std::fmt::Debug for ShipLogin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} on port {}", self.user, self.port)
     }
 }
 

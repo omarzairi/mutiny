@@ -3,10 +3,11 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use mutiny::crew::Crew;
+use mutiny::crew::{self, Crew};
 use mutiny::harbor::{Access, ContainerSpec, Harbor, Volume};
 use mutiny::ledger::{Ledger, State};
 use mutiny::mutineer::{Attack, Mutineer, StepOutcome, Wipe};
+use mutiny::rescue::{Rescue, rescue};
 use mutiny::ship::{Ship, ShipKind};
 use tokio_postgres::Client;
 
@@ -227,5 +228,56 @@ async fn wipe_is_contained_on_sealed() {
     assert_eq!(number(&operator, "select count(*) from orders").await, 0);
     let base = look(&harbor, &ship.backups[0].volume, "ls /look/base/backup_label").await;
     assert_eq!(base, "/look/base/backup_label");
+    harbor.sink().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn rescue_restores_to_the_mark() {
+    let (harbor, ledger) = (Harbor::open().await.unwrap(), Ledger::new());
+    let ship = Ship::launch(&harbor, ShipKind::Sealed, &ledger, 1).await.unwrap();
+    let operator = ship.operator.connect().await.unwrap();
+    let mark: String = operator
+        .query_one("select pg_current_wal_lsn()::text", &[])
+        .await
+        .unwrap()
+        .get(0);
+    crew::load(&operator, &ledger, 100, &mut crew::seeded(9))
+        .await
+        .unwrap();
+    ship.wait_for_backups().await.unwrap();
+    harbor.stop(&ship.db).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let result = rescue(&harbor, &ship, &mark, deadline).await.unwrap();
+    let Rescue::Restored {
+        login,
+        backup,
+        reached_mark,
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!((backup.as_str(), reached_mark), ("recent", true));
+    let restored = login.connect().await.unwrap();
+    assert_eq!(number(&restored, "select count(*) from orders").await, 2000);
+    harbor.sink().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn rescue_admits_when_nothing_survived() {
+    let harbor = Harbor::open().await.unwrap();
+    let ship = Ship::launch(&harbor, ShipKind::Sealed, &Ledger::new(), 1)
+        .await
+        .unwrap();
+    harbor.kill(&ship.db).await.unwrap();
+    harbor
+        .exec(&ship.vault, "root", &["find", "/vault/base", "-delete"])
+        .await
+        .unwrap();
+    let result = rescue(&harbor, &ship, "0/1", Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(matches!(result, Rescue::NothingSurvived), "{result:?}");
     harbor.sink().await.unwrap();
 }
