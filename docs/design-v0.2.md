@@ -16,7 +16,7 @@ recovery take?
 2. **Attack** with the login you named and the powers it has in your roles. The attack covers every
    schema.
 3. **Kill switch** (optional). After `--kill-after`, the login is blocked and its sessions are ended, as an
-   operator would do. `--pace` slows the attack down, so you can see what a fast reaction saves.
+   operator would do. `--pace` slows the attack down, so you can see what a fast reaction saves. Without it, the alarm ends the attack the same way after `--alarm-delay`.
 4. **Measure** what the attack destroyed.
 5. **Recover** by restoring the backup again into a new container, on the clock.
 6. **Compare** every table with the first restore.

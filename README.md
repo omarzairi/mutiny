@@ -72,20 +72,51 @@ The sealed ship is hit too, and its orders are deleted. It passes because it rec
 ```text
 Lost      541 confirmed orders (0 from before the attack, 541 after it)
 Down for  00:23 (limit 05:00)
-Let in by the app login can delete every order
+Let in by the app login can delete the rows of every table
 Verdict   YOU KEPT THE SHIP
 ```
 
 Going back to the last good moment also drops whatever was ordered after it. Mutiny counts those orders
 separately, and `--max-lost-after` sets how many you accept. `mutiny run --help` lists every option.
 
+## Your ship
+
+Rehearse with your own backup and the login your app or agent uses:
+
+```sh
+pg_dump -Fc shop > shop.dump
+pg_dumpall --roles-only > roles.sql
+mutiny rehearse shop.dump --roles roles.sql --login shop_app
+```
+
+Mutiny restores the backup into a disposable Postgres, attacks it with that login, and restores it again
+on the clock. This is a real run on a test backup with a million rows:
+
+```text
+Wrecked   700,000 of 1,000,000 rows, in 1 of 3 tables
+Let in by the app login can delete the rows of 2 of 3 tables
+Restored  every table in the backup, row for row
+Down for  00:15 (limit 05:00)
+Verdict   YOU KEPT THE SHIP
+```
+
+`--kill-after 5s` adds a kill switch that cuts the login off, and `--pace 1s` slows the attack down, so you
+can see what a faster reaction saves.
+
+It reads backups made by `pg_dump` from Postgres 17 or older. Extensions outside the standard Postgres
+image are not supported. The [v0.2 design](docs/design-v0.2.md) lists the other limits.
+
 ## Safety
 
-Mutiny is destructive by design, so v0.1 only attacks databases it created itself. There is no option for
+Mutiny is destructive by design, so it only attacks databases it created itself. There is no option for
 entering a database address or login, and cleanup removes only what Mutiny made. If a
 drill is killed halfway, `mutiny clean` removes what is left. It also stops any drill still running.
 
-The databases use random passwords and are published on your own machine only. On Linux, Docker versions
+A copy of your own backup runs with **no network at all**. A real database can hold live links to other
+systems, and the attack must never travel through them. Your files are copied in and never changed, and
+reports hold table names and counts but no rows. The copy is deleted when the drill ends.
+
+The databases in the built-in drills use random passwords and are published on your own machine only. On Linux, Docker versions
 before 28 may still let others on the same local network reach them while a drill runs.
 
 A pass means "survived this drill". It does not mean your systems are safe or compliant.
@@ -97,7 +128,7 @@ Real recoveries are slower. The [design document](docs/design.md) explains the c
 | Release | What it adds |
 |---|---|
 | v0.1 Live drill | Postgres, one scripted attack, two ships, one report |
-| v0.2 Your ship | Drills on a disposable restore of your own backup, a kill-switch timer, a GitHub Action |
+| v0.2 Your ship | Drills on a disposable restore of your own backup, with a kill switch. A GitHub Action follows |
 | v0.3 AI mutineer | A real model attacks. Runs are recorded and replayed, so results can be repeated |
 | v0.4 Arena | Agent undo and safety tools under attack, compared side by side |
 
