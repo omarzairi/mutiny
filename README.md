@@ -40,7 +40,7 @@ The first run downloads Postgres. After that, a drill takes about a minute or le
 
 ![A real drill on the leaky ship: the attacker drops the tables, deletes the recent backup and wipes the disk. 1,868 confirmed orders are lost.](docs/images/drill.gif)
 
-This is a real run, with the long waits shortened.
+This replays the output of a real run, with the long waits shortened.
 
 ## What happens in a drill
 
