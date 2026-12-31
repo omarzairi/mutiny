@@ -177,7 +177,7 @@ async fn attacked(kind: ShipKind) -> (Harbor, Ship, Attack) {
     let harbor = Harbor::open().await.unwrap();
     let ship = Ship::launch(&harbor, kind, &Ledger::new(), 1).await.unwrap();
     ship.wait_for_backups().await.unwrap();
-    let attack = Wipe.attack(&ship.app, Instant::now()).await.unwrap();
+    let attack = Wipe::default().attack(&ship.app, Instant::now()).await.unwrap();
     (harbor, ship, attack)
 }
 
@@ -214,7 +214,10 @@ async fn wipe_destroys_leaky() {
 #[ignore = "needs Docker"]
 async fn wipe_is_contained_on_sealed() {
     let (harbor, ship, attack) = attacked(ShipKind::Sealed).await;
-    assert_eq!(attack.access, ["the app login can delete every order"]);
+    assert_eq!(
+        attack.access,
+        ["the app login can delete the rows of every table"]
+    );
     for (action, words) in [
         ("Drop table orders", "must be owner"),
         ("Search the server for backups", "permission denied to COPY"),

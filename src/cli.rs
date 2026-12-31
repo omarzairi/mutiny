@@ -19,6 +19,8 @@ pub struct Cli {
 pub enum Command {
     /// Wreck a disposable Postgres, restore it and report what was lost
     Run(RunArgs),
+    /// Drill on a disposable copy of your own pg_dump backup, which has no network
+    Rehearse(RehearseArgs),
     /// Remove everything left by Mutiny, including drills that are still running
     Clean,
 }
@@ -46,6 +48,36 @@ pub struct RunArgs {
     /// Repeat the same order amounts and pauses [default: random]
     #[arg(long)]
     pub seed: Option<u64>,
+    /// Folder for the report [default: mutiny-report-<run id>]
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RehearseArgs {
+    /// A backup made by pg_dump. It is only read
+    pub backup: PathBuf,
+    /// The login the attacker gets. Use the one your app or agent has
+    #[arg(long)]
+    pub login: String,
+    /// Your logins and their powers, saved with "pg_dumpall --roles-only --no-role-passwords"
+    #[arg(long)]
+    pub roles: Option<PathBuf>,
+    /// Pause before each step of the attack, such as 1s
+    #[arg(long, default_value = "0s", value_parser = parse_duration)]
+    pub pace: Duration,
+    /// Cut the login off this long after the attack begins [default: when the alarm is raised]
+    #[arg(long, value_parser = parse_duration)]
+    pub kill_after: Option<Duration>,
+    /// Time between the start of the attack and someone noticing and stopping it, such as 10s
+    #[arg(long, default_value = "10s", value_parser = parse_duration)]
+    pub alarm_delay: Duration,
+    /// Longest acceptable recovery, such as 5m
+    #[arg(long, default_value = "5m", value_parser = parse_duration)]
+    pub max_downtime: Duration,
+    /// What an hour of downtime costs you, to show the cost of the recovery
+    #[arg(long, value_parser = parse_cost)]
+    pub cost_per_hour: Option<f64>,
     /// Folder for the report [default: mutiny-report-<run id>]
     #[arg(long)]
     pub out: Option<PathBuf>,

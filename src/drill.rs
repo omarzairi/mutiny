@@ -74,8 +74,16 @@ pub struct DrillReport {
 
 /// Runs one drill, passing on each line of progress, and removes everything it created.
 pub async fn run(harbor: &Harbor, options: DrillOptions, say: impl Fn(&str)) -> Result<DrillReport> {
-    let mut drill = pin!(sequence(harbor, options, &say));
-    // A crash must not skip the cleanup below.
+    guarded(harbor, &say, sequence(harbor, options, &say)).await
+}
+
+/// Runs a drill to its end, even if it crashes, and then removes everything it created.
+pub(crate) async fn guarded<T>(
+    harbor: &Harbor,
+    say: &impl Fn(&str),
+    drill: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut drill = pin!(drill);
     let result = poll_fn(|context| {
         let step = AssertUnwindSafe(|| drill.as_mut().poll(context));
         catch_unwind(step).unwrap_or_else(|_| Poll::Ready(Err(anyhow!("Mutiny crashed during the drill"))))
@@ -134,7 +142,7 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
             options.customers
         ),
     );
-    let attack = Wipe.attack(&ship.app, started).await?;
+    let attack = Wipe::default().attack(&ship.app, started).await?;
     for step in &attack.steps {
         let result = match &step.outcome {
             StepOutcome::Done { .. } => "done",

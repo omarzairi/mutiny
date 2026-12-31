@@ -1,11 +1,14 @@
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
-use mutiny::cli::{Cli, Command, RunArgs};
+use mutiny::cli::{Cli, Command, RehearseArgs, RunArgs};
 use mutiny::drill::{self, DrillOptions};
 use mutiny::harbor::{self, Harbor};
+use mutiny::rehearse::{self, RehearseOptions};
 use mutiny::report::{self, Folder};
 use mutiny::verdict::Limits;
 use tokio::signal::ctrl_c;
@@ -19,6 +22,7 @@ const BROKEN: u8 = 2;
 async fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(args) => run(args).await,
+        Command::Rehearse(args) => rehearse(args).await,
         Command::Clean => clean().await,
     };
     ExitCode::from(result.unwrap_or_else(|error| {
@@ -28,18 +32,6 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: RunArgs) -> Result<u8> {
-    let chosen = args.out.map(Folder::claim).transpose()?;
-    let harbor = match Harbor::open().await {
-        Ok(harbor) => harbor,
-        Err(error) => {
-            chosen.into_iter().for_each(Folder::abandon);
-            return Err(error);
-        }
-    };
-    let folder = match chosen {
-        Some(folder) => folder,
-        None => Folder::claim(format!("mutiny-report-{}", harbor.run_id()).into())?,
-    };
     let options = DrillOptions {
         ship: args.ship,
         customers: args.customers,
@@ -52,8 +44,81 @@ async fn run(args: RunArgs) -> Result<u8> {
         seed: args.seed.unwrap_or_else(short_seed),
         sabotage: None,
     };
+    with_report(args.out, async |harbor| {
+        let report = drill::run(harbor, options, show).await?;
+        Ok(Finished {
+            terminal: report::terminal(&report),
+            json: report::json(&report),
+            html: report::html(&report),
+            survived: report.verdict.survived,
+        })
+    })
+    .await
+}
+
+async fn rehearse(args: RehearseArgs) -> Result<u8> {
+    for file in [Some(&args.backup), args.roles.as_ref()].into_iter().flatten() {
+        if !file.is_file() {
+            bail!("there is no file at {}", file.display());
+        }
+        let mut start = [0; 2];
+        let read = File::open(file).and_then(|mut file| file.read(&mut start));
+        read.with_context(|| format!("could not read {}", file.display()))?;
+        if start == [0x1f, 0x8b] {
+            bail!("{} is compressed with gzip. Decompress it first.", file.display());
+        }
+    }
+    if args.kill_after.is_some_and(|kill| kill >= args.alarm_delay) {
+        bail!("--kill-after must be shorter than --alarm-delay, because the alarm ends the attack too");
+    }
+    let options = RehearseOptions {
+        backup: args.backup,
+        roles: args.roles,
+        login: args.login,
+        pace: args.pace,
+        kill_after: args.kill_after,
+        alarm_delay: args.alarm_delay,
+        max_downtime: args.max_downtime,
+        cost_per_hour: args.cost_per_hour,
+    };
+    with_report(args.out, async |harbor| {
+        let report = rehearse::run(harbor, options, show).await?;
+        Ok(Finished {
+            terminal: rehearse::terminal(&report),
+            json: rehearse::json(&report),
+            html: rehearse::html(&report),
+            survived: report.survived,
+        })
+    })
+    .await
+}
+
+struct Finished {
+    terminal: String,
+    json: String,
+    html: String,
+    survived: bool,
+}
+
+/// Claims the report folder, runs a drill until it ends or is interrupted, and saves what it found.
+async fn with_report(
+    out: Option<PathBuf>,
+    drill: impl AsyncFnOnce(&Harbor) -> Result<Finished>,
+) -> Result<u8> {
+    let chosen = out.map(Folder::claim).transpose()?;
+    let harbor = match Harbor::open().await {
+        Ok(harbor) => harbor,
+        Err(error) => {
+            chosen.into_iter().for_each(Folder::abandon);
+            return Err(error);
+        }
+    };
+    let folder = match chosen {
+        Some(folder) => folder,
+        None => Folder::claim(format!("mutiny-report-{}", harbor.run_id()).into())?,
+    };
     let finished = tokio::select! {
-        result = drill::run(&harbor, options, show) => result.map(Some),
+        result = drill(&harbor) => result.map(Some),
         _ = interrupted() => stop_early(&harbor).await.map(|()| None),
     };
     let report = match finished {
@@ -63,9 +128,12 @@ async fn run(args: RunArgs) -> Result<u8> {
             return unfinished.map(|_| BROKEN);
         }
     };
-    show(&format!("\n{}", report::terminal(&report)));
-    show(&format!("Full report: {}", folder.save(&report)?.display()));
-    Ok(if report.verdict.survived { SURVIVED } else { LOST })
+    show(&format!("\n{}", report.terminal));
+    show(&format!(
+        "Full report: {}",
+        folder.save(&report.json, &report.html)?.display()
+    ));
+    Ok(if report.survived { SURVIVED } else { LOST })
 }
 
 /// Prints a line. If nobody is reading any more, the drill carries on and still cleans up.

@@ -62,3 +62,20 @@ fn an_unreachable_docker_leaves_no_folder_behind() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!folder.exists());
 }
+
+#[test]
+fn a_kill_switch_must_come_before_the_alarm() {
+    let output = mutiny(&["rehearse", "Cargo.toml", "--login", "app", "--kill-after", "10s"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--alarm-delay"));
+}
+
+#[test]
+fn a_compressed_backup_is_refused_with_advice() {
+    let file = std::env::temp_dir().join(format!("mutiny-{}.sql.gz", std::process::id()));
+    std::fs::write(&file, [0x1f, 0x8b, 8, 0]).unwrap();
+    let output = mutiny(&["rehearse", file.to_str().unwrap(), "--login", "app"]);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Decompress"));
+}

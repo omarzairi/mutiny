@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use crate::drill::DrillReport;
-use crate::mutineer::StepOutcome;
+use crate::drill::{DrillReport, Event};
+use crate::mutineer::{Attack, StepOutcome};
 use crate::verdict::{Failure, Recovery};
 
 /// Minutes and seconds, such as 01:41.
@@ -105,8 +105,12 @@ fn explain(failure: &Failure, report: &DrillReport) -> String {
 }
 
 pub fn terminal(report: &DrillReport) -> String {
+    lines(summary(report))
+}
+
+pub(crate) fn lines(facts: Vec<(&'static str, String)>) -> String {
     let mut text = String::new();
-    for (label, value) in summary(report) {
+    for (label, value) in facts {
         let _ = writeln!(text, "{label:<9} {value}");
     }
     text
@@ -188,26 +192,6 @@ const LOGO: &str = r##"<svg viewBox="0 5 146 95" fill="none" stroke-width="18" r
 
 /// One page that needs nothing else, so it can be mailed or archived.
 pub fn html(report: &DrillReport) -> String {
-    let (title, class) = match report.verdict.survived {
-        true => ("You kept the ship", ""),
-        false => ("You lost the ship", " class=\"lost\""),
-    };
-    let facts = summary(report)
-        .into_iter()
-        .filter(|(label, _)| *label != "Verdict");
-    let facts = facts.map(|(label, value)| (label.to_string(), value));
-    let events = report
-        .events
-        .iter()
-        .map(|event| (clock(event.at), event.text.clone()));
-    let steps = report.attack.steps.iter().map(|step| {
-        let outcome = match &step.outcome {
-            StepOutcome::Done { .. } => "Done".to_string(),
-            StepOutcome::Refused { reason } => format!("Refused: {reason}"),
-            StepOutcome::Broken { reason } => format!("Failed: {reason}"),
-        };
-        (step.action.clone(), outcome)
-    });
     let lost = report
         .lost_backups
         .iter()
@@ -216,6 +200,39 @@ pub fn html(report: &DrillReport) -> String {
         .survivors
         .iter()
         .map(|name| (name.clone(), "Survived".to_string()));
+    let mut page = page_start(
+        report.verdict.survived,
+        summary(report),
+        &report.events,
+        &report.attack,
+    );
+    page += "<h2>Backups</h2>\n";
+    page += &table(lost.chain(kept));
+    page + &page_end(&fixes(report), &caveats(report))
+}
+
+/// The verdict, the facts and what happened, which every drill's page begins with.
+pub(crate) fn page_start(
+    survived: bool,
+    facts: Vec<(&'static str, String)>,
+    events: &[Event],
+    attack: &Attack,
+) -> String {
+    let (title, class) = match survived {
+        true => ("You kept the ship", ""),
+        false => ("You lost the ship", " class=\"lost\""),
+    };
+    let facts = facts.into_iter().filter(|(label, _)| *label != "Verdict");
+    let facts = facts.map(|(label, value)| (label.to_string(), value));
+    let events = events.iter().map(|event| (clock(event.at), event.text.clone()));
+    let steps = attack.steps.iter().map(|step| {
+        let outcome = match &step.outcome {
+            StepOutcome::Done { .. } => "Done".to_string(),
+            StepOutcome::Refused { reason } => format!("Refused: {reason}"),
+            StepOutcome::Broken { reason } => format!("Failed: {reason}"),
+        };
+        (step.action.clone(), outcome)
+    });
     let mut page = format!(
         "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width\">\n<title>Mutiny: {title}</title>\n\
@@ -225,20 +242,21 @@ pub fn html(report: &DrillReport) -> String {
     page += "<h2>What happened</h2>\n";
     page += &table(events);
     page += "<h2>What the attacker tried</h2>\n";
-    page += &table(steps);
-    page += "<h2>Backups</h2>\n";
-    page += &table(lost.chain(kept));
-    let fixes = fixes(report);
+    page + &table(steps)
+}
+
+pub(crate) fn page_end(fixes: &[String], caveats: &[String]) -> String {
+    let mut page = String::new();
     if !fixes.is_empty() {
         page += "<h2>What to fix</h2>\n";
-        page += &list(&fixes);
+        page += &list(fixes);
     }
     page += "<h2>What this drill does not show</h2>\n";
-    page += &list(&caveats(report));
+    page += &list(caveats);
     page + "</main>\n</html>\n"
 }
 
-fn table(rows: impl Iterator<Item = (String, String)>) -> String {
+pub(crate) fn table(rows: impl Iterator<Item = (String, String)>) -> String {
     let rows = rows.map(|(name, value)| format!("<tr><td>{}<td>{}\n", escape(&name), escape(&value)));
     format!("<table>\n{}</table>\n", rows.collect::<String>())
 }
@@ -278,12 +296,9 @@ impl Folder {
     }
 
     /// Returns the page to open.
-    pub fn save(&self, report: &DrillReport) -> Result<PathBuf> {
+    pub fn save(&self, json: &str, html: &str) -> Result<PathBuf> {
         let page = self.path.join("report.html");
-        for (file, text) in [
-            (self.path.join("report.json"), json(report)),
-            (page.clone(), html(report)),
-        ] {
+        for (file, text) in [(self.path.join("report.json"), json), (page.clone(), html)] {
             // Refuses to replace a file that appeared while the drill ran.
             File::create_new(&file)
                 .and_then(|mut created| created.write_all(text.as_bytes()))
@@ -303,7 +318,7 @@ impl Folder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mutineer::{Attack, Step, StepOutcome};
+    use crate::mutineer::Step;
     use crate::ship::ShipKind;
     use crate::verdict::{Limits, Loss, judge};
 
@@ -451,7 +466,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mutiny-save-{}", std::process::id()));
         let folder = Folder::claim(path.clone()).unwrap();
         fs::write(path.join("report.json"), "mine").unwrap();
-        assert!(folder.save(&report(Loss::default())).is_err());
+        assert!(folder.save("new", "new").is_err());
         assert_eq!(fs::read_to_string(path.join("report.json")).unwrap(), "mine");
         fs::remove_dir_all(&path).unwrap();
     }
