@@ -130,6 +130,13 @@ impl Harbor {
         self.docker(&args).await
     }
 
+    /// Starts a command inside the container and leaves it running.
+    pub async fn exec_detached(&self, container: &Container, user: &str, command: &[&str]) -> Result<()> {
+        let mut args = vec!["exec", "-d", "-u", user, &container.name];
+        args.extend(command);
+        self.docker(&args).await.map(drop)
+    }
+
     /// Asks Postgres to shut down cleanly, which also flushes the change log to its receiver.
     pub async fn stop(&self, container: &Container) -> Result<()> {
         self.docker(&["stop", "-t", "10", &container.name])
