@@ -25,7 +25,7 @@ fn docker(args: &[&str]) -> String {
 
 /// Everything Docker still holds for a run.
 fn leftovers(run: &str) -> String {
-    let filter = format!("label=mutiny.run={run}");
+    let filter = format!("label=io.github.omarzairi.mutiny.run={run}");
     let lists: [&[&str]; 3] = [&["ps", "-aq"], &["volume", "ls", "-q"], &["network", "ls", "-q"]];
     lists
         .iter()
