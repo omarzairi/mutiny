@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use mutiny::cli::{Cli, Command, RunArgs};
 use mutiny::drill::{self, DrillOptions};
@@ -29,7 +29,13 @@ async fn main() -> ExitCode {
 
 async fn run(args: RunArgs) -> Result<u8> {
     let chosen = args.out.map(Folder::claim).transpose()?;
-    let harbor = Harbor::open().await?;
+    let harbor = match Harbor::open().await {
+        Ok(harbor) => harbor,
+        Err(error) => {
+            chosen.into_iter().for_each(Folder::abandon);
+            return Err(error);
+        }
+    };
     let folder = match chosen {
         Some(folder) => folder,
         None => Folder::claim(format!("mutiny-report-{}", harbor.run_id()).into())?,
@@ -43,12 +49,12 @@ async fn run(args: RunArgs) -> Result<u8> {
             max_lost_after: args.max_lost_after,
         },
         cost_per_hour: args.cost_per_hour,
-        seed: args.seed.unwrap_or_else(rand::random),
+        seed: args.seed.unwrap_or_else(short_seed),
         sabotage: None,
     };
     let finished = tokio::select! {
         result = drill::run(&harbor, options, show) => result.map(Some),
-        _ = ctrl_c() => stop_early(&harbor).await.map(|()| None),
+        _ = interrupted() => stop_early(&harbor).await.map(|()| None),
     };
     let report = match finished {
         Ok(Some(report)) => report,
@@ -67,10 +73,39 @@ fn show(line: &str) {
     let _ = writeln!(io::stdout(), "{line}");
 }
 
+/// Small enough for every JSON reader to keep exactly.
+fn short_seed() -> u64 {
+    rand::random::<u64>() >> 11
+}
+
+/// Waits for Ctrl+C, or for the system asking Mutiny to end.
+async fn interrupted() {
+    #[cfg(unix)]
+    let ended = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => signal.recv().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    // Windows allows a few seconds after the window is closed, which may not be enough to finish.
+    #[cfg(windows)]
+    let ended = async {
+        match tokio::signal::windows::ctrl_close() {
+            Ok(mut signal) => signal.recv().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c() => {}
+        _ = ended => {}
+    }
+}
+
 async fn stop_early(harbor: &Harbor) -> Result<()> {
     eprintln!("Stopping and cleaning up. Press Ctrl+C again to leave now.");
     tokio::select! {
-        result = harbor.sink() => result?,
+        result = harbor.sink() => result.context("run \"mutiny clean\" to remove what is left")?,
         _ = ctrl_c() => eprintln!("Run \"mutiny clean\" to remove what is left."),
     }
     Ok(())

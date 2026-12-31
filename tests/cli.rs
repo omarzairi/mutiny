@@ -50,3 +50,15 @@ fn an_existing_report_is_never_overwritten() {
     std::fs::remove_file(&file).unwrap();
     std::fs::remove_dir(&folder).unwrap();
 }
+
+#[test]
+fn an_unreachable_docker_leaves_no_folder_behind() {
+    let folder = std::env::temp_dir().join(format!("mutiny-unreachable-{}", std::process::id()));
+    let output = Command::new(env!("CARGO_BIN_EXE_mutiny"))
+        .args(["run", "--out", folder.to_str().unwrap()])
+        .env("DOCKER_HOST", "tcp://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!folder.exists());
+}
