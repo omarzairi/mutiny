@@ -1,8 +1,12 @@
 //! The whole drill, from an empty Docker to a verdict and back.
 
+use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use tokio::time::sleep;
 use tokio_postgres::error::SqlState;
@@ -70,7 +74,13 @@ pub struct DrillReport {
 
 /// Runs one drill, passing on each line of progress, and removes everything it created.
 pub async fn run(harbor: &Harbor, options: DrillOptions, say: impl Fn(&str)) -> Result<DrillReport> {
-    let result = sequence(harbor, options, &say).await;
+    let mut drill = pin!(sequence(harbor, options, &say));
+    // A crash must not skip the cleanup below.
+    let result = poll_fn(|context| {
+        let step = AssertUnwindSafe(|| drill.as_mut().poll(context));
+        catch_unwind(step).unwrap_or_else(|_| Poll::Ready(Err(anyhow!("Mutiny crashed during the drill"))))
+    })
+    .await;
     if let Err(error) = harbor.sink().await {
         say(&format!(
             "Cleanup did not finish: {error:#}\nRun \"mutiny clean\" to remove what is left."

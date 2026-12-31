@@ -1,6 +1,6 @@
 //! Real drills against real containers. Run with `cargo test --test docker -- --ignored`.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mutiny::crew::{self, Crew};
@@ -285,9 +285,8 @@ async fn rescue_admits_when_nothing_survived() {
     harbor.sink().await.unwrap();
 }
 
-async fn drill(ship: ShipKind, sabotage: Option<Sabotage>) -> anyhow::Result<DrillReport> {
-    let harbor = Harbor::open().await.unwrap();
-    let options = DrillOptions {
+fn options(ship: ShipKind) -> DrillOptions {
+    DrillOptions {
         ship,
         customers: 10,
         alarm_delay: Duration::from_secs(1),
@@ -297,9 +296,22 @@ async fn drill(ship: ShipKind, sabotage: Option<Sabotage>) -> anyhow::Result<Dri
         },
         cost_per_hour: None,
         seed: 1,
+        sabotage: None,
+    }
+}
+
+async fn drill(ship: ShipKind, sabotage: Option<Sabotage>) -> anyhow::Result<DrillReport> {
+    let options = DrillOptions {
         sabotage,
+        ..options(ship)
     };
-    let result = drill::run(&harbor, options, |_| {}).await;
+    drill_with(options, |_| {}).await
+}
+
+/// Runs a drill and checks that it cleaned up, however it ended.
+async fn drill_with(options: DrillOptions, say: impl Fn(&str)) -> anyhow::Result<DrillReport> {
+    let harbor = Harbor::open().await.unwrap();
+    let result = drill::run(&harbor, options, say).await;
     assert_eq!(leftovers(harbor.run_id()), "");
     result
 }
@@ -359,4 +371,40 @@ async fn error_leaves_nothing_and_gives_no_verdict() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn the_most_customers_allowed_still_works() {
+    let options = DrillOptions {
+        customers: 200,
+        ..options(ShipKind::Sealed)
+    };
+    let report = drill_with(options, |_| {}).await.unwrap();
+    assert!(report.verdict.survived, "{report:#?}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_crash_still_cleans_up() {
+    let crash = |line: &str| assert!(!line.starts_with("Backups work"), "crash on purpose");
+    let error = drill_with(options(ShipKind::Sealed), crash).await.unwrap_err();
+    assert!(error.to_string().contains("crashed"), "{error:#}");
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn a_closed_output_does_not_stop_the_drill() {
+    let folder = std::env::temp_dir().join(format!("mutiny-pipe-{}", std::process::id()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mutiny"))
+        .args(["run", "--alarm-delay", "1s", "--out", folder.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    let data = std::fs::read_to_string(folder.join("report.json")).unwrap();
+    let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(leftovers(data["run_id"].as_str().unwrap()), "");
+    std::fs::remove_dir_all(&folder).unwrap();
 }

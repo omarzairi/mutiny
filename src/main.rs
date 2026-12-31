@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -46,7 +47,7 @@ async fn run(args: RunArgs) -> Result<u8> {
         sabotage: None,
     };
     let finished = tokio::select! {
-        result = drill::run(&harbor, options, |line| println!("{line}")) => result.map(Some),
+        result = drill::run(&harbor, options, show) => result.map(Some),
         _ = ctrl_c() => stop_early(&harbor).await.map(|()| None),
     };
     let report = match finished {
@@ -56,9 +57,14 @@ async fn run(args: RunArgs) -> Result<u8> {
             return unfinished.map(|_| BROKEN);
         }
     };
-    print!("\n{}", report::terminal(&report));
-    println!("\nFull report: {}", folder.save(&report)?.display());
+    show(&format!("\n{}", report::terminal(&report)));
+    show(&format!("Full report: {}", folder.save(&report)?.display()));
     Ok(if report.verdict.survived { SURVIVED } else { LOST })
+}
+
+/// Prints a line. If nobody is reading any more, the drill carries on and still cleans up.
+fn show(line: &str) {
+    let _ = writeln!(io::stdout(), "{line}");
 }
 
 async fn stop_early(harbor: &Harbor) -> Result<()> {
