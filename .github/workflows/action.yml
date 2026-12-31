@@ -1,0 +1,65 @@
+name: Action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: [action.yml, .github/workflows/action.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drills:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The sealed ship survives
+        uses: ./
+        with:
+          report: sealed
+      - name: The leaky ship does not
+        id: leaky
+        continue-on-error: true
+        uses: ./
+        with:
+          ship: leaky
+          report: leaky
+          version: v0.2.0
+      - name: Make a backup with a limited login
+        run: |
+          docker run -d --name shop -e POSTGRES_PASSWORD=unused postgres:17-bookworm
+          until docker exec shop pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done
+          docker exec -i shop psql -q -v ON_ERROR_STOP=1 -U postgres <<'SQL'
+          create role shop_app login;
+          create table orders (id int primary key, note text);
+          insert into orders select n, md5(n::text) from generate_series(1, 1000) n;
+          grant select, delete on orders to shop_app;
+          SQL
+          docker exec shop pg_dump -U postgres -Fc postgres > shop.dump
+          docker exec shop pg_dumpall -U postgres --roles-only --no-role-passwords > roles.sql
+      - name: A backup is rehearsed
+        id: rehearsal
+        uses: ./
+        with:
+          backup: shop.dump
+          roles: roles.sql
+          login: shop_app
+          options: --pace 1s --cost-per-hour 1000
+          report: rehearsal
+      - name: Check the results
+        env:
+          LEAKY: ${{ steps.leaky.outputs.survived }}
+          LEAKY_OUTCOME: ${{ steps.leaky.outcome }}
+          REHEARSAL: ${{ steps.rehearsal.outputs.survived }}
+        run: |
+          test "$LEAKY" = false && test "$LEAKY_OUTCOME" = failure && test "$REHEARSAL" = true
+          grep -q '"survived": true' sealed/report.json
+          grep -q 'Down for' "$PWD/rehearsal/report.html"
