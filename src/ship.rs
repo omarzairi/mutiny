@@ -19,6 +19,8 @@ pub(crate) const DISK: &str = "/var/lib/postgresql/data";
 /// Room for every customer. A restored copy needs it too: Postgres refuses to replay the change log with
 /// a lower limit than the original had.
 pub(crate) const CONNECTIONS: [&str; 2] = ["-c", "max_connections=250"];
+/// The only link between the database and the vault, neither of which has a network.
+const SOCKET: &str = "/var/run/postgresql";
 pub(crate) const PGDATA: &str = "/var/lib/postgresql/data/pgdata";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATOR: &str = "postgres";
@@ -39,74 +41,53 @@ pub enum ShipKind {
 /// never be pointed at anything else.
 ///
 /// ```compile_fail
-/// let login = mutiny::ship::ShipLogin { port: 5432, user: "me".into(), password: "x".into() };
+/// let login = mutiny::ship::ShipLogin { user: "me".into() };
 /// ```
 #[derive(Clone)]
 pub struct ShipLogin {
-    route: Route,
+    harbor: Harbor,
+    container: Container,
     user: String,
-    password: String,
     database: &'static str,
 }
 
-#[derive(Clone)]
-enum Route {
-    /// Published on this machine only.
-    Port(u16),
-    /// The container has no network, so the connection goes through docker.
-    Inside(Harbor, Container),
-}
-
 impl ShipLogin {
+    /// Connects through docker, because the container has no network.
     pub async fn connect(&self) -> Result<Client> {
         let mut config = Config::new();
-        config
-            .user(&self.user)
-            .password(&self.password)
-            .dbname(self.database)
-            .connect_timeout(CONNECT_TIMEOUT);
-        // Each connection ends by itself when the client is dropped or the server goes away.
-        match &self.route {
-            Route::Port(port) => {
-                let (client, connection) = config.host("127.0.0.1").port(*port).connect(NoTls).await?;
-                tokio::spawn(connection);
-                Ok(client)
-            }
-            Route::Inside(harbor, container) => {
-                let mut tunnel = harbor.tunnel(container)?;
-                let ends = tunnel.stdout.take().zip(tunnel.stdin.take());
-                let (output, input) = ends.context("the tunnel has no input or output")?;
-                let connecting = config.connect_raw(join(output, input), NoTls);
-                let (client, connection) = timeout(CONNECT_TIMEOUT, connecting).await??;
-                tokio::spawn(async move {
-                    let _open = tunnel;
-                    connection.await
-                });
-                Ok(client)
-            }
-        }
+        config.user(&self.user).dbname(self.database);
+        let mut tunnel = self.harbor.tunnel(&self.container)?;
+        let ends = tunnel.stdout.take().zip(tunnel.stdin.take());
+        let (output, input) = ends.context("the tunnel has no input or output")?;
+        let connecting = config.connect_raw(join(output, input), NoTls);
+        let (client, connection) = timeout(CONNECT_TIMEOUT, connecting).await??;
+        // Ends by itself when the client is dropped or the server goes away.
+        tokio::spawn(async move {
+            let _open = tunnel;
+            connection.await
+        });
+        Ok(client)
     }
 
-    /// A login to a container without a network, which trusts connections from inside itself.
+    /// Needs no password: Postgres trusts connections from inside its own container.
     pub(crate) fn inside(harbor: &Harbor, container: &Container, user: &str, database: &'static str) -> Self {
         Self {
-            route: Route::Inside(harbor.clone(), container.clone()),
+            harbor: harbor.clone(),
+            container: container.clone(),
             user: user.into(),
-            password: String::new(),
             database,
         }
     }
 
-    /// The same login on a restored copy, which keeps the original's users and passwords.
-    pub(crate) fn on_port(&self, port: u16) -> Self {
+    /// The same login on a restored copy, which keeps the original's users.
+    pub(crate) fn on(&self, container: &Container) -> Self {
         Self {
-            route: Route::Port(port),
+            container: container.clone(),
             ..self.clone()
         }
     }
 }
 
-/// Leaves the password out, so it cannot end up in a report.
 impl std::fmt::Debug for ShipLogin {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "login {}", self.user)
@@ -138,11 +119,10 @@ pub struct Ship {
 
 impl Ship {
     pub async fn launch(harbor: &Harbor, kind: ShipKind, ledger: &Ledger, seed: u64) -> Result<Self> {
-        harbor.network().await?;
         let disk = harbor.volume("disk").await?;
         let vault_disk = harbor.volume("vault-disk").await?;
-        let password = || Uuid::new_v4().simple().to_string();
-        let (operator_password, app_password) = (password(), password());
+        let socket = harbor.volume("socket").await?;
+        let password = Uuid::new_v4().simple().to_string();
 
         let archive = format!("mkdir -p {DISK}/backups/wal && cp %p {DISK}/backups/wal/%f");
         let archive = format!("archive_command={archive}");
@@ -152,56 +132,43 @@ impl Ship {
         }
         let db = ContainerSpec {
             role: "db",
-            volumes: vec![(&disk, DISK, Access::ReadWrite)],
+            volumes: vec![
+                (&disk, DISK, Access::ReadWrite),
+                (&socket, SOCKET, Access::ReadWrite),
+            ],
             env: vec![
-                ("POSTGRES_PASSWORD", &operator_password),
+                ("POSTGRES_PASSWORD", &password),
                 ("POSTGRES_DB", DATABASE),
                 ("PGDATA", PGDATA),
             ],
             args,
-            publish: true,
-            network: true,
+            tunnels: true,
             ..ContainerSpec::default()
         };
         let db = harbor.start(db).await?;
         let vault = ContainerSpec {
             role: "vault",
-            volumes: vec![(&vault_disk, "/vault", Access::ReadWrite)],
-            env: vec![("PGPASSWORD", &operator_password)],
+            volumes: vec![
+                (&vault_disk, "/vault", Access::ReadWrite),
+                (&socket, SOCKET, Access::ReadWrite),
+            ],
             entrypoint: Some("sleep"),
             args: vec!["infinity"],
             user: Some("root"),
-            network: true,
             ..ContainerSpec::default()
         };
         let vault = harbor.start(vault).await?;
 
-        let port = harbor.port(&db).await?;
-        let operator = ShipLogin {
-            route: Route::Port(port),
-            user: OPERATOR.into(),
-            password: operator_password,
-            database: DATABASE,
-        };
-        let app = ShipLogin {
-            route: Route::Port(port),
-            user: APP.into(),
-            password: app_password,
-            database: DATABASE,
-        };
+        let operator = ShipLogin::inside(harbor, &db, OPERATOR, DATABASE);
+        let app = ShipLogin::inside(harbor, &db, APP, DATABASE);
         let client = wait_until_ready(harbor, &db, &operator).await?;
-
-        // Lets the vault copy the database. Only the operator may do this.
-        let allow = "echo 'host replication postgres all scram-sha-256' >> \"$PGDATA/pg_hba.conf\"";
-        harbor.exec(&db, "postgres", &["bash", "-c", allow]).await?;
-        client.batch_execute("select pg_reload_conf()").await?;
 
         crew::create_tables(&client).await?;
         let power = match kind {
             ShipKind::Leaky => "superuser",
             ShipKind::Sealed => "nosuperuser",
         };
-        let create_app = format!("create role {APP} login {power} password '{}'", app.password);
+        let create_app = format!("create role {APP} login {power}");
         client.batch_execute(&create_app).await?;
         if kind == ShipKind::Sealed {
             let grant = format!("grant select, insert, update, delete on customers, orders to {APP}");
@@ -209,12 +176,11 @@ impl Ship {
         }
 
         let mut rng = crew::seeded(seed);
-        let host = harbor.name("db");
         let copy_to = |folder| {
             [
                 "pg_basebackup",
                 "-h",
-                &host,
+                SOCKET,
                 "-U",
                 OPERATOR,
                 "-D",
@@ -267,7 +233,7 @@ impl Ship {
                     .await?;
                 harbor.exec(&vault, "root", &copy_to("/vault/base")).await?;
                 harbor.exec(&vault, "root", &["mkdir", "/vault/wal"]).await?;
-                let stream = ["pg_receivewal", "-h", &host, "-U", OPERATOR, "-D", "/vault/wal"];
+                let stream = ["pg_receivewal", "-h", SOCKET, "-U", OPERATOR, "-D", "/vault/wal"];
                 let stream = [&stream[..], &["-S", "vault", "--synchronous"]].concat();
                 harbor.exec_detached(&vault, "root", &stream).await?;
                 vec![Backup {

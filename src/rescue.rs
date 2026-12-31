@@ -163,29 +163,18 @@ async fn restore(
         volumes: vec![(&disk, DISK, Access::ReadWrite)],
         env: vec![("PGDATA", PGDATA)],
         args: CONNECTIONS.to_vec(),
-        publish: true,
-        network: true,
+        tunnels: true,
         ..ContainerSpec::default()
     };
     let container = harbor.start(spec).await?;
-    let mut login = None;
+    let login = ship.operator.on(&container);
     loop {
         if !harbor.status(&container).await?.running {
             return Ok(Attempt::Failed(classify(&harbor.logs(&container).await?)));
         }
-        if login.is_none() {
-            // Fails if Postgres stopped since the check above, which the next round will explain.
-            login = harbor
-                .port(&container)
-                .await
-                .ok()
-                .map(|port| ship.operator.on_port(port));
-        }
-        if let Some(login) = &login
-            && has_recovered(login).await
-        {
+        if has_recovered(&login).await {
             return Ok(Attempt::Ready {
-                login: login.clone(),
+                login,
                 reached_mark: mark.is_some(),
             });
         }

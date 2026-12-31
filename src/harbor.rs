@@ -36,7 +36,7 @@ pub enum Access {
     ReadWrite,
 }
 
-/// How to start a container. The default joins no network and publishes nothing.
+/// How to start a container. None of them has a network.
 #[derive(Default)]
 pub struct ContainerSpec<'a> {
     pub role: &'a str,
@@ -46,10 +46,6 @@ pub struct ContainerSpec<'a> {
     pub entrypoint: Option<&'a str>,
     pub args: Vec<&'a str>,
     pub user: Option<&'a str>,
-    /// Reachable from this machine on a random port.
-    pub publish: bool,
-    /// Can talk to the other containers of this run.
-    pub network: bool,
     /// Lets connections through [`Harbor::tunnel`] end safely. Without it, Postgres is the first process in
     /// the container, inherits what a closed tunnel leaves behind, and restarts because it seems to have
     /// crashed.
@@ -101,14 +97,6 @@ impl Harbor {
 
     pub async fn pull_image(&self) -> Result<()> {
         self.docker(&["pull", "-q", IMAGE]).await.map(drop)
-    }
-
-    pub async fn network(&self) -> Result<()> {
-        let run = self.run_label();
-        let name = self.name("net");
-        self.docker(&["network", "create", "--label", LABEL, "--label", &run, &name])
-            .await
-            .map(drop)
     }
 
     pub async fn volume(&self, role: &str) -> Result<Volume> {
@@ -193,20 +181,13 @@ impl Harbor {
         Ok(text)
     }
 
-    pub async fn port(&self, container: &Container) -> Result<u16> {
-        let text = self.docker(&["port", &container.name, "5432/tcp"]).await?;
-        let port = text.lines().next().and_then(|line| line.rsplit(':').next());
-        port.and_then(|port| port.parse().ok())
-            .with_context(|| format!("no published port in {text:?}"))
-    }
-
     /// Removes everything this run created.
     pub async fn sink(&self) -> Result<()> {
         let _wait_for_running_commands = self.gate.write().await;
         remove_labelled(&self.run_label()).await.map(drop)
     }
 
-    /// The name other containers of this run use to reach this one.
+    /// What docker calls this run's container or volume.
     pub fn name(&self, role: &str) -> String {
         format!("mutiny-{}-{role}", self.run)
     }
@@ -287,12 +268,9 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
     let mut add = |words: &[&str]| args.extend(words.iter().map(|word| word.to_string()));
     add(&["run", mode, "--name", &format!("mutiny-{run}-{}", spec.role)]);
     add(&["--label", LABEL, "--label", &format!("{RUN_LABEL}={run}")]);
-    let network = if spec.network {
-        format!("mutiny-{run}-net")
-    } else {
-        "none".into()
-    };
-    add(&["--network", &network]);
+    add(&["--network", "none"]);
+    // The attacker may get a shell in here, so it cannot gain more rights or flood the computer.
+    add(&["--security-opt", "no-new-privileges", "--pids-limit", "2000"]);
     for (volume, path, access) in &spec.volumes {
         let suffix = if *access == Access::ReadOnly { ":ro" } else { "" };
         add(&["-v", &format!("{}:{path}{suffix}", volume.name)]);
@@ -302,9 +280,6 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
     }
     if spec.tunnels {
         add(&["--init"]);
-    }
-    if spec.publish {
-        add(&["-p", "127.0.0.1::5432"]);
     }
     if let Some(user) = spec.user {
         add(&["--user", user]);
@@ -387,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn containers_are_labelled_local_and_never_see_host_folders() {
+    fn containers_are_labelled_and_cut_off_from_everything() {
         let volume = Volume {
             name: "mutiny-abc-db".into(),
         };
@@ -397,7 +372,6 @@ mod tests {
                 role: "db",
                 volumes: vec![(&volume, "/data", Access::ReadOnly)],
                 env: vec![("PGPASSWORD", "secret")],
-                publish: true,
                 ..ContainerSpec::default()
             },
             "-d",
@@ -405,21 +379,11 @@ mod tests {
         let text = args.join(" ");
         assert!(text.starts_with("run -d --name mutiny-abc-db --label io.github.omarzairi.mutiny=1 --label io.github.omarzairi.mutiny.run=abc "));
         assert!(text.contains(" -v mutiny-abc-db:/data:ro "));
-        assert!(text.contains(" -p 127.0.0.1::5432 "));
+        assert!(text.contains(" --network none ") && !text.contains(" -p "));
+        assert!(text.contains(" --security-opt no-new-privileges "));
         assert!(text.contains(" -e PGPASSWORD "));
         assert!(!text.contains("secret"));
         assert!(text.ends_with(IMAGE));
-
-        let isolated = run_args(
-            "abc",
-            &ContainerSpec {
-                role: "look",
-                ..ContainerSpec::default()
-            },
-            "--rm",
-        );
-        let isolated = isolated.join(" ");
-        assert!(isolated.contains(" --network none ") && !isolated.contains(" -p "));
     }
 
     #[test]

@@ -116,8 +116,8 @@ A copy of your own backup runs with **no network at all**. A real database can h
 systems, and the attack must never travel through them. Your files are copied in and never changed, and
 reports hold table names and counts but no rows. The copy is deleted when the drill ends.
 
-The databases in the built-in drills use random passwords and are published on your own machine only. On Linux, Docker versions
-before 28 may still let others on the same local network reach them while a drill runs.
+The databases in the built-in drills have no network either. Nothing on your computer or beyond it can reach
+them, and an attacker who takes over the server has nowhere to go.
 
 A pass means "survived this drill". It does not mean your systems are safe or compliant.
 The attack is one fixed script, the database is small, and Mutiny knows exactly when the attack began.

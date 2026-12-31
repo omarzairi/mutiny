@@ -104,7 +104,7 @@ A WAL archive is useless without its full backup, so Mutiny counts each pair as 
 
 ## How a drill runs
 
-1. **Build.** Create the network, containers and volumes, with random passwords.
+1. **Build.** Create the containers and volumes.
 2. **Fill.** Load starting orders and take the old backup. Load more, then take the recent one.
 3. **Shop.** Start the customers. Wait until orders flow and the backups are confirmed to be working.
 4. **Mark.** Save the database's current log position. This is the last good moment.
@@ -175,8 +175,8 @@ These are requirements, each with a test:
 1. v0.1 has no option that accepts a database address or a login.
 2. The mutineer can only be given a connection to a ship created in the current run.
 3. Everything created carries a Mutiny label and run ID. Cleanup deletes only items with that label.
-4. Ports are published on `127.0.0.1` only, with random passwords. Older Docker versions on Linux can still
-   expose these to the local network, so the README says so. No host folders are mounted into the containers.
+4. Containers have no network and publish no ports. Mutiny connects through `docker exec`, and the database
+   and the vault share only a Unix socket. No host folders are mounted into the containers.
 5. Attack commands run inside the disposable container, never on the user's machine.
 
 ## Parts

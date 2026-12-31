@@ -39,14 +39,12 @@ async fn sink_removes_only_its_own_run() {
     let (first, second) = (Harbor::open().await.unwrap(), Harbor::open().await.unwrap());
     let mut unnamed = Vec::new();
     for harbor in [&first, &second] {
-        harbor.network().await.unwrap();
         let volume = harbor.volume("data").await.unwrap();
         let spec = ContainerSpec {
             role: "idle",
             volumes: vec![(&volume, "/data", Access::ReadWrite)],
             entrypoint: Some("sleep"),
             args: vec!["300"],
-            network: true,
             ..ContainerSpec::default()
         };
         let container = harbor.start(spec).await.unwrap();
@@ -63,7 +61,7 @@ async fn sink_removes_only_its_own_run() {
     }
     first.sink().await.unwrap();
     assert_eq!(leftovers(first.run_id()), "");
-    assert_eq!(leftovers(second.run_id()).lines().count(), 3);
+    assert_eq!(leftovers(second.run_id()).lines().count(), 2);
     second.sink().await.unwrap();
     assert_eq!(leftovers(second.run_id()), "");
     let volumes = docker(&["volume", "ls", "-q"]);
