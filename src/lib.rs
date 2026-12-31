@@ -4,7 +4,7 @@ pub mod drill;
 pub mod harbor;
 pub mod ledger;
 pub mod mutineer;
-
+pub mod rehearse;
 pub mod report;
 pub mod rescue;
 pub mod ship;
