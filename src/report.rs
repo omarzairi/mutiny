@@ -1,7 +1,8 @@
 //! Turns a finished drill into something people can read.
 
 use std::fmt::Write;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -51,6 +52,9 @@ pub fn summary(report: &DrillReport) -> Vec<(&'static str, String)> {
                 "Lost",
                 format!("{total} ({before} from before the attack, {after} after it)"),
             ));
+        }
+        None if matches!(report.recovery, Recovery::TimedOut { .. }) => {
+            lines.push(("Lost", "not counted, because the restore did not finish".into()));
         }
         None => lines.push(("Lost", "everything".into())),
     }
@@ -130,7 +134,8 @@ pub fn fixes(report: &DrillReport) -> Vec<String> {
     if !report.lost_backups.is_empty() {
         fixes.push("Keep a backup where the database login cannot reach it.");
     }
-    if report.loss.as_ref().is_none_or(|loss| loss.before() > 0) {
+    let unfinished = matches!(report.recovery, Recovery::TimedOut { .. });
+    if !unfinished && report.loss.as_ref().is_none_or(|loss| loss.before() > 0) {
         fixes.push("Stream the change log to separate storage, so the backup is never far behind.");
     }
     if report.verdict.failures.contains(&Failure::TooSlow) {
@@ -279,7 +284,10 @@ impl Folder {
             (self.path.join("report.json"), json(report)),
             (page.clone(), html(report)),
         ] {
-            fs::write(&file, text).with_context(|| format!("could not write {}", file.display()))?;
+            // Refuses to replace a file that appeared while the drill ran.
+            File::create_new(&file)
+                .and_then(|mut created| created.write_all(text.as_bytes()))
+                .with_context(|| format!("could not write {}", file.display()))?;
         }
         Ok(page)
     }
@@ -416,5 +424,35 @@ mod tests {
         report.cost_per_hour = Some(1000.0);
         assert_eq!(cost(&report), Some(500.0));
         assert!(terminal(&report).contains("Cost      500 (at 1,000 per hour)"));
+    }
+
+    #[test]
+    fn an_unfinished_restore_is_not_called_a_loss() {
+        let mut report = report(Loss::default());
+        report.recovery = Recovery::TimedOut {
+            backup: "recent".into(),
+        };
+        report.loss = None;
+        report.verdict = judge(&report.recovery, None, &report.limits);
+        assert!(terminal(&report).contains("Lost      not counted, because the restore did not finish"));
+        assert_eq!(
+            fixes(&report)
+                .iter()
+                .filter(|fix| fix.contains("change log"))
+                .count(),
+            0
+        );
+        report.recovery = Recovery::NothingSurvived;
+        assert!(terminal(&report).contains("Lost      everything"));
+    }
+
+    #[test]
+    fn a_report_that_appears_during_the_drill_is_kept() {
+        let path = std::env::temp_dir().join(format!("mutiny-save-{}", std::process::id()));
+        let folder = Folder::claim(path.clone()).unwrap();
+        fs::write(path.join("report.json"), "mine").unwrap();
+        assert!(folder.save(&report(Loss::default())).is_err());
+        assert_eq!(fs::read_to_string(path.join("report.json")).unwrap(), "mine");
+        fs::remove_dir_all(&path).unwrap();
     }
 }
