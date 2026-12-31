@@ -4,11 +4,12 @@
 //! that label.
 
 use std::io::ErrorKind;
-use std::process::Output;
+use std::path::{Path, absolute};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -49,6 +50,10 @@ pub struct ContainerSpec<'a> {
     pub publish: bool,
     /// Can talk to the other containers of this run.
     pub network: bool,
+    /// Lets connections through [`Harbor::tunnel`] end safely. Without it, Postgres is the first process in
+    /// the container, inherits what a closed tunnel leaves behind, and restarts because it seems to have
+    /// crashed.
+    pub tunnels: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +141,27 @@ impl Harbor {
         let mut args = vec!["exec", "-d", "-u", user, &container.name];
         args.extend(command);
         self.docker(&args).await.map(drop)
+    }
+
+    /// Copies a file from this machine into the container, which is the only way in. It is never mounted.
+    pub async fn copy_in(&self, container: &Container, file: &Path, inside: &str) -> Result<()> {
+        let file = absolute(file)?;
+        let file = file.to_str().context("the file's path is not valid text")?;
+        let target = format!("{}:{inside}", container.name);
+        self.docker(&["cp", "-L", file, &target]).await.map(drop)
+    }
+
+    /// Opens a connection to Postgres in a container that has no network. It travels through docker
+    /// itself, over the returned process's input and output.
+    pub fn tunnel(&self, container: &Container) -> Result<Child> {
+        const RELAY: &str = "exec 3<>/dev/tcp/127.0.0.1/5432 4<&0; cat <&4 >&3 & cat <&3; kill $!";
+        command(&["exec", "-i", &container.name, "bash", "-c", RELAY], &[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| explain_missing(&error))
     }
 
     /// Asks Postgres to shut down cleanly, which also flushes the change log to its receiver.
@@ -273,6 +299,9 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
     }
     for (name, _) in &spec.env {
         add(&["-e", name]);
+    }
+    if spec.tunnels {
+        add(&["--init"]);
     }
     if spec.publish {
         add(&["-p", "127.0.0.1::5432"]);

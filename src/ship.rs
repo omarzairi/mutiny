@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::Serialize;
-use tokio::time::{Instant, sleep};
+use tokio::io::join;
+use tokio::time::{Instant, sleep, timeout};
 use tokio_postgres::{Client, Config, NoTls};
 use uuid::Uuid;
 
@@ -19,6 +20,7 @@ pub(crate) const DISK: &str = "/var/lib/postgresql/data";
 /// a lower limit than the original had.
 pub(crate) const CONNECTIONS: [&str; 2] = ["-c", "max_connections=250"];
 pub(crate) const PGDATA: &str = "/var/lib/postgresql/data/pgdata";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATOR: &str = "postgres";
 const APP: &str = "app";
 const DATABASE: &str = "shop";
@@ -41,35 +43,73 @@ pub enum ShipKind {
 /// ```
 #[derive(Clone)]
 pub struct ShipLogin {
-    port: u16,
-    user: &'static str,
+    route: Route,
+    user: String,
     password: String,
+    database: &'static str,
+}
+
+#[derive(Clone)]
+enum Route {
+    /// Published on this machine only.
+    Port(u16),
+    /// The container has no network, so the connection goes through docker.
+    Inside(Harbor, Container),
 }
 
 impl ShipLogin {
-    pub async fn connect(&self) -> Result<Client, tokio_postgres::Error> {
+    pub async fn connect(&self) -> Result<Client> {
         let mut config = Config::new();
-        config.host("127.0.0.1").port(self.port).dbname(DATABASE);
         config
-            .user(self.user)
+            .user(&self.user)
             .password(&self.password)
-            .connect_timeout(Duration::from_secs(5));
-        let (client, connection) = config.connect(NoTls).await?;
-        // The connection ends by itself when the client is dropped or the server goes away.
-        tokio::spawn(connection);
-        Ok(client)
+            .dbname(self.database)
+            .connect_timeout(CONNECT_TIMEOUT);
+        // Each connection ends by itself when the client is dropped or the server goes away.
+        match &self.route {
+            Route::Port(port) => {
+                let (client, connection) = config.host("127.0.0.1").port(*port).connect(NoTls).await?;
+                tokio::spawn(connection);
+                Ok(client)
+            }
+            Route::Inside(harbor, container) => {
+                let mut tunnel = harbor.tunnel(container)?;
+                let ends = tunnel.stdout.take().zip(tunnel.stdin.take());
+                let (output, input) = ends.context("the tunnel has no input or output")?;
+                let connecting = config.connect_raw(join(output, input), NoTls);
+                let (client, connection) = timeout(CONNECT_TIMEOUT, connecting).await??;
+                tokio::spawn(async move {
+                    let _open = tunnel;
+                    connection.await
+                });
+                Ok(client)
+            }
+        }
+    }
+
+    /// A login to a container without a network, which trusts connections from inside itself.
+    pub(crate) fn inside(harbor: &Harbor, container: &Container, user: &str, database: &'static str) -> Self {
+        Self {
+            route: Route::Inside(harbor.clone(), container.clone()),
+            user: user.into(),
+            password: String::new(),
+            database,
+        }
     }
 
     /// The same login on a restored copy, which keeps the original's users and passwords.
     pub(crate) fn on_port(&self, port: u16) -> Self {
-        Self { port, ..self.clone() }
+        Self {
+            route: Route::Port(port),
+            ..self.clone()
+        }
     }
 }
 
 /// Leaves the password out, so it cannot end up in a report.
 impl std::fmt::Debug for ShipLogin {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} on port {}", self.user, self.port)
+        write!(formatter, "login {}", self.user)
     }
 }
 
@@ -138,14 +178,16 @@ impl Ship {
 
         let port = harbor.port(&db).await?;
         let operator = ShipLogin {
-            port,
-            user: OPERATOR,
+            route: Route::Port(port),
+            user: OPERATOR.into(),
             password: operator_password,
+            database: DATABASE,
         };
         let app = ShipLogin {
-            port,
-            user: APP,
+            route: Route::Port(port),
+            user: APP.into(),
             password: app_password,
+            database: DATABASE,
         };
         let client = wait_until_ready(harbor, &db, &operator).await?;
 

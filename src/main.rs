@@ -64,7 +64,12 @@ async fn run(args: RunArgs) -> Result<u8> {
         }
     };
     show(&format!("\n{}", report::terminal(&report)));
-    show(&format!("Full report: {}", folder.save(&report)?.display()));
+    show(&format!(
+        "Full report: {}",
+        folder
+            .save(&report::json(&report), &report::html(&report))?
+            .display()
+    ));
     Ok(if report.verdict.survived { SURVIVED } else { LOST })
 }
 
