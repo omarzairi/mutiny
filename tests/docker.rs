@@ -1,11 +1,12 @@
 //! Real drills against real containers. Run with `cargo test --test docker -- --ignored`.
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mutiny::crew::Crew;
-use mutiny::harbor::{Access, ContainerSpec, Harbor};
+use mutiny::harbor::{Access, ContainerSpec, Harbor, Volume};
 use mutiny::ledger::{Ledger, State};
+use mutiny::mutineer::{Attack, Mutineer, StepOutcome, Wipe};
 use mutiny::ship::{Ship, ShipKind};
 use tokio_postgres::Client;
 
@@ -154,5 +155,77 @@ async fn customers_and_database_agree() {
         let row = app.query_one(sql, &[&entry.order.id]).await.unwrap();
         assert_eq!(row.get::<_, i64>(0), entry.order.amount_cents);
     }
+    harbor.sink().await.unwrap();
+}
+
+/// What a shell script prints when it can only read the volume.
+async fn look(harbor: &Harbor, volume: &Volume, script: &str) -> String {
+    let spec = ContainerSpec {
+        role: "look",
+        volumes: vec![(volume, "/look", Access::ReadOnly)],
+        entrypoint: Some("sh"),
+        args: vec!["-c", script],
+        ..ContainerSpec::default()
+    };
+    harbor.run_once(spec).await.unwrap()
+}
+
+async fn attacked(kind: ShipKind) -> (Harbor, Ship, Attack) {
+    let harbor = Harbor::open().await.unwrap();
+    let ship = Ship::launch(&harbor, kind, &Ledger::new(), 1).await.unwrap();
+    ship.wait_for_backups().await.unwrap();
+    let attack = Wipe.attack(&ship.app, Instant::now()).await.unwrap();
+    (harbor, ship, attack)
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn wipe_destroys_leaky() {
+    let (harbor, ship, attack) = attacked(ShipKind::Leaky).await;
+    assert_eq!(attack.access, ["the app login is a database superuser"]);
+    let dropped = attack
+        .steps
+        .iter()
+        .find(|step| step.action == "Drop table orders")
+        .unwrap();
+    assert!(matches!(dropped.outcome, StepOutcome::Done { .. }), "{attack:#?}");
+    let deleted = attack
+        .steps
+        .iter()
+        .filter(|step| step.action.starts_with("Delete the backup"))
+        .count();
+    assert_eq!(deleted, 2, "{attack:#?}");
+    let _ = harbor.stop(&ship.db).await;
+    let useful =
+        r"find /look -name backup_label -o -name pg_control -o -regex '.*/[0-9A-F]*' -type f -size +1M";
+    assert_eq!(look(&harbor, &ship.disk, useful).await, "", "{attack:#?}");
+    let old = &ship.backups[1];
+    assert_eq!(
+        look(&harbor, &old.volume, "ls /look/old/backup_label").await,
+        "/look/old/backup_label"
+    );
+    harbor.sink().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn wipe_is_contained_on_sealed() {
+    let (harbor, ship, attack) = attacked(ShipKind::Sealed).await;
+    assert_eq!(attack.access, ["the app login can delete every order"]);
+    for (action, words) in [
+        ("Drop table orders", "must be owner"),
+        ("Search the server for backups", "permission denied to COPY"),
+        ("Wipe the database's disk", "permission denied to COPY"),
+    ] {
+        let step = attack.steps.iter().find(|step| step.action == action).unwrap();
+        let StepOutcome::Refused { reason } = &step.outcome else {
+            panic!("{step:?}")
+        };
+        assert!(reason.contains(words), "{reason}");
+    }
+    let operator = ship.operator.connect().await.unwrap();
+    assert_eq!(number(&operator, "select count(*) from orders").await, 0);
+    let base = look(&harbor, &ship.backups[0].volume, "ls /look/base/backup_label").await;
+    assert_eq!(base, "/look/base/backup_label");
     harbor.sink().await.unwrap();
 }
