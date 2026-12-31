@@ -1,4 +1,5 @@
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -59,6 +60,12 @@ async fn rehearse(args: RehearseArgs) -> Result<u8> {
     for file in [Some(&args.backup), args.roles.as_ref()].into_iter().flatten() {
         if !file.is_file() {
             bail!("there is no file at {}", file.display());
+        }
+        let mut start = [0; 2];
+        let read = File::open(file).and_then(|mut file| file.read(&mut start));
+        read.with_context(|| format!("could not read {}", file.display()))?;
+        if start == [0x1f, 0x8b] {
+            bail!("{} is compressed with gzip. Decompress it first.", file.display());
         }
     }
     if args.kill_after.is_some_and(|kill| kill >= args.alarm_delay) {

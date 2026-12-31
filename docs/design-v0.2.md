@@ -30,13 +30,20 @@ You survive if the backup restores, every table matches, and it fits within `--m
   through `docker exec` instead of a port.
 - **Your files are only read.** They are copied into the container, never mounted.
 - **There is still no option for a database address or password.** The only input is a file.
-- **Reports hold table names, row counts and Postgres messages, never rows.**
+- **Reports hold table names, row counts and permission errors, never rows.** Other Postgres messages are
+  reduced to an error code, because a trigger can put data in them. If a backup does not restore, the
+  reason is shown in the terminal only.
 - The copy holds your real data until the drill ends. Cleanup removes it.
 
 ## Limits
 
 - Backups made by `pg_dump`, as a plain, custom or tar file, from Postgres 17 or older. Plain files made
   with `--create`, and files from `pg_dumpall`, are not supported, except for the roles.
+- Backups made with `--no-owner` or `--no-acl` leave out what the login may do. If that leaves the login
+  with no rights at all, the drill stops without a verdict.
+- A backup that does not restore gives exit code 2, not a lost ship: the cause may be this copy, such as a
+  missing extension.
+- The drill needs disk space for about two restored copies plus the backup.
 - Extensions that the standard Postgres image does not include will stop the restore.
 - Mutiny cannot see where you keep the backup, so it assumes the attacker cannot reach it. It also cannot
   know what changed after the backup was taken. Both are stated in the report.

@@ -85,7 +85,7 @@ Rehearse with your own backup and the login your app or agent uses:
 
 ```sh
 pg_dump -Fc shop > shop.dump
-pg_dumpall --roles-only > roles.sql
+pg_dumpall --roles-only --no-role-passwords > roles.sql
 mutiny rehearse shop.dump --roles roles.sql --login shop_app
 ```
 
@@ -109,7 +109,7 @@ image are not supported. The [v0.2 design](docs/design-v0.2.md) lists the other 
 ## Safety
 
 Mutiny is destructive by design, so it only attacks databases it created itself. There is no option for
-entering a database address or login, and cleanup removes only what Mutiny made. If a
+entering a database address or password, and cleanup removes only what Mutiny made. If a
 drill is killed halfway, `mutiny clean` removes what is left. It also stops any drill still running.
 
 A copy of your own backup runs with **no network at all**. A real database can hold live links to other

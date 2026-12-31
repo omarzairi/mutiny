@@ -58,6 +58,8 @@ pub struct Rehearsal {
     pub rows: u64,
     pub events: Vec<Event>,
     pub attack: Attack,
+    /// Lines of the roles file that Postgres refused. The login may be weaker here than in real life.
+    pub role_errors: usize,
     /// Missing when the attack left no database to look at.
     pub damage: Option<Damage>,
     /// Whether the kill switch ended the attack. Missing when there was none.
@@ -92,6 +94,8 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
             "the backup restored no tables. Plain backups made with --create, or by pg_dumpall, do not work here."
         );
     }
+    check_rights(&operator, &options.login).await?;
+    let role_errors = copy.role_errors().await?;
     let app = copy.login(&options.login);
     let (tables, rows) = (before.0.len(), before.rows());
     let size = |number, word| format!("{} {word}{}", count(number), if number == 1 { "" } else { "s" });
@@ -130,20 +134,26 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
     for (at, text) in timeline {
         happened(at, text);
     }
-    let kill_switch_in_time = options.kill_after.map(|_| killed_at.is_some());
+    // A disk wipe runs outside Postgres, so ending the session does not stop it.
+    let in_time = killed_at.is_some() && !wiped(&attack);
+    let kill_switch_in_time = options.kill_after.map(|_| in_time);
 
+    drop(operator);
+    if !alarm_ended_it {
+        sleep((started + options.alarm_delay).saturating_duration_since(Instant::now())).await;
+        happened(started.elapsed(), alarm);
+    }
+
+    // Measuring is not part of a real recovery, so the clock stands still meanwhile.
+    let paused = Instant::now();
     let damage = match measure(&copy, &before).await {
         Ok(damage) => Some(damage),
         // Only a wiped disk explains a database that cannot be read.
         Err(_) if wiped(&attack) => None,
         Err(error) => return Err(error.context("could not measure what the attack destroyed")),
     };
-    drop(operator);
-    if !alarm_ended_it {
-        sleep((started + options.alarm_delay).saturating_duration_since(Instant::now())).await;
-        happened(started.elapsed(), alarm);
-    }
     let _ = harbor.kill(&copy.container).await;
+    let started = started + paused.elapsed();
 
     let limit = started + options.max_downtime;
     let recovery = recover(harbor, &options, &before, started, limit).await?;
@@ -154,7 +164,11 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
             clock(options.max_downtime)
         ),
     };
-    happened(started.elapsed(), outcome);
+    let finished = match &recovery {
+        Recovery::Restored { downtime, .. } => *downtime,
+        Recovery::TimedOut => started.elapsed(),
+    };
+    happened(finished, outcome);
     let survived = match &recovery {
         Recovery::Restored { downtime, differs } => *downtime <= options.max_downtime && differs.is_empty(),
         Recovery::TimedOut => false,
@@ -166,6 +180,7 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
         rows,
         events,
         attack,
+        role_errors,
         damage,
         kill_switch_in_time,
         recovery,
@@ -191,7 +206,7 @@ async fn attack(
         kill_began.set(true);
         cut_off(operator, &options.login)
             .await
-            .map(|()| started.elapsed())
+            .map(|ended| ended.then(|| started.elapsed()))
     });
     let mut attack = pin!(wipe.attack(app, started));
     let (attack, killed) = tokio::select! {
@@ -203,7 +218,7 @@ async fn attack(
         killed = &mut kill => (attack.await?, Some(killed)),
     };
     // Cutting off fails if the attack already took the server down.
-    Ok((attack, killed.and_then(Result::ok)))
+    Ok((attack, killed.and_then(Result::ok).flatten()))
 }
 
 async fn measure(copy: &Copy, before: &Snapshot) -> Result<Damage> {
@@ -239,13 +254,11 @@ async fn recover(
     if !fresh.restore(options, Some(limit)).await? {
         return Ok(Recovery::TimedOut);
     }
+    let downtime = started.elapsed();
     let client = fresh.login(OPERATOR).connect().await?;
     let damage = before.damage(&Snapshot::take(&client).await?);
     let differs = [damage.gone, damage.changed].concat();
-    Ok(Recovery::Restored {
-        downtime: started.elapsed(),
-        differs,
-    })
+    Ok(Recovery::Restored { downtime, differs })
 }
 
 /// A Postgres with no network, holding a copy of the backup.
@@ -293,6 +306,18 @@ impl Copy {
         ShipLogin::inside(&self.harbor, &self.container, user, DATABASE)
     }
 
+    /// How many lines of the roles file Postgres refused.
+    async fn role_errors(&self) -> Result<usize> {
+        let count = "cat /tmp/roles.errors 2>/dev/null || echo 0";
+        let count = self
+            .harbor
+            .exec(&self.container, "root", &["bash", "-c", count])
+            .await?;
+        count
+            .parse()
+            .context("could not count the errors in the roles file")
+    }
+
     /// Restores the backup, and says whether it finished before the limit.
     async fn restore(&self, options: &RehearseOptions, limit: Option<Instant>) -> Result<bool> {
         let copy_in = async |file: &Path, inside| {
@@ -320,7 +345,7 @@ impl Copy {
                 "" => {}
                 "0" => return Ok(true),
                 _ => {
-                    let log = "grep -aiE 'error|fatal' /tmp/restore.log | head -n 1 || true";
+                    let log = "grep -aE 'ERROR:|FATAL:|error:' /tmp/restore.log | head -n 1 || true";
                     let log = self
                         .harbor
                         .exec(&self.container, "root", &["bash", "-c", log])
@@ -339,14 +364,19 @@ impl Copy {
 /// Stops at the first error in the backup, because a restore that skips things proves nothing. The files
 /// are removed afterwards, so the attacker does not find a backup that would not be there in real life.
 const RESTORE: &str = r#"cd /tmp
+set -o pipefail
 sql="psql -X -q -h 127.0.0.1 -U mutiny_operator -d mutiny_copy"
 {
-    # Reports roles that already exist as errors, which is fine.
-    if [ -e roles.sql ]; then $sql -f roles.sql > /dev/null 2>&1; fi
+    # Roles that already exist are fine. Other errors are counted, because they can change the logins.
+    if [ -e roles.sql ]; then
+        $sql -f roles.sql 2>&1 > /dev/null | grep "ERROR:" | grep -vc "already exists" > roles.errors
+    fi
     if [ "$(head -c 5 backup)" = PGDMP ] || tar -tf backup toc.dat > /dev/null 2>&1; then
         pg_restore -h 127.0.0.1 -U mutiny_operator -d mutiny_copy --exit-on-error backup
     else
-        $sql -v ON_ERROR_STOP=1 -f backup > /dev/null
+        # Backups made with --clean begin by dropping what an empty database does not have.
+        clean="1,/^CREATE /{/^(DROP |ALTER TABLE .* DROP CONSTRAINT )/d}"
+        LC_ALL=C sed -E "$clean" backup | $sql -v ON_ERROR_STOP=1 -f - > /dev/null
     fi
 } > restore.log 2>&1
 status=$?
@@ -357,7 +387,7 @@ fn explain(log: &str, has_roles: bool) -> String {
     let reason = if log.is_empty() { "no reason given" } else { log };
     let mut text = format!("your backup did not restore: {reason}");
     if log.contains("role \"") && log.contains("does not exist") && !has_roles {
-        text += "\nSave your roles with \"pg_dumpall --roles-only\" and pass the file with --roles.";
+        text += "\nSave your roles with \"pg_dumpall --roles-only --no-role-passwords\" and pass the file with --roles.";
     } else if log.contains("unsupported version") {
         text += "\nMutiny restores backups from Postgres 17 or older.";
     } else if log.contains("extension \"") {
@@ -367,21 +397,40 @@ fn explain(log: &str, has_roles: bool) -> String {
 }
 
 async fn check_login(operator: &Client, login: &str) -> Result<()> {
+    if login == OPERATOR {
+        bail!("\"{login}\" is Mutiny's own login. Use the one your app or agent has.");
+    }
     let row = operator
         .query_opt("select rolcanlogin from pg_roles where rolname = $1", &[&login])
         .await?;
     match row.map(|row| row.get(0)) {
-        Some(true) => Ok(()),
+        Some(true) => {}
         Some(false) => bail!("the role \"{login}\" is not allowed to log in"),
         None => bail!(
             "there is no login called \"{login}\" in the backup.\n\
-             Save your roles with \"pg_dumpall --roles-only\" and pass the file with --roles."
+             Save your roles with \"pg_dumpall --roles-only --no-role-passwords\" and pass the file with --roles."
         ),
     }
+    Ok(())
 }
 
-/// What an operator would do: block the login, then end its sessions.
-async fn cut_off(operator: &Client, login: &str) -> Result<()> {
+/// Stops when the login has no rights at all, because an attack that cannot do anything proves nothing.
+async fn check_rights(operator: &Client, login: &str) -> Result<()> {
+    let sql =
+        "select coalesce(bool_or(has_table_privilege($1, c.oid, 'select, insert, update, delete')), false)
+               from pg_class c join pg_namespace n on n.oid = c.relnamespace
+               where c.relkind in ('r', 'p') and n.nspname <> 'information_schema' and n.nspname !~ '^pg_'";
+    if !operator.query_one(sql, &[&login]).await?.get::<_, bool>(0) {
+        bail!(
+            "\"{login}\" has no rights on any table in this copy, so an attack would prove nothing.\n\
+             Backups made with --no-owner or --no-acl leave the rights out. Make one without those options."
+        );
+    }
+    Ok(())
+}
+
+/// What an operator would do: block the login, then end its sessions. Says whether there were any left.
+async fn cut_off(operator: &Client, login: &str) -> Result<bool> {
     let quoted: String = operator
         .query_one("select quote_ident($1)", &[&login])
         .await?
@@ -390,8 +439,8 @@ async fn cut_off(operator: &Client, login: &str) -> Result<()> {
         .batch_execute(&format!("alter role {quoted} nologin"))
         .await?;
     let sql = "select pg_terminate_backend(pid) from pg_stat_activity where usename = $1";
-    operator.query(sql, &[&login]).await?;
-    Ok(())
+    let ended = operator.query(sql, &[&login]).await?;
+    Ok(ended.iter().any(|row| row.get(0)))
 }
 
 pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
@@ -413,6 +462,17 @@ pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
     }
     if !report.attack.access.is_empty() {
         facts.push(("Let in by", report.attack.access.join(", ")));
+    }
+    if report.role_errors > 0 {
+        let lines = if report.role_errors == 1 {
+            "1 line".into()
+        } else {
+            format!("{} lines", report.role_errors)
+        };
+        facts.push((
+            "Unclear",
+            format!("{lines} of the roles file failed, so the login may be weaker here"),
+        ));
     }
     let limit = clock(report.max_downtime);
     match &report.recovery {
@@ -476,6 +536,7 @@ fn caveats(report: &Rehearsal) -> Vec<String> {
         "Anything written after the backup was taken would be lost too. Mutiny cannot see how much that is."
             .into(),
         "Mutiny cannot see where you keep the backup. It assumes the attacker cannot reach it.".into(),
+        "Only the rows of ordinary tables were compared, not views, sequences or large objects.".into(),
         format!(
             "The alarm was assumed to come {} seconds after the attack began.",
             report.alarm_delay.as_secs()
@@ -526,6 +587,7 @@ mod tests {
                 access: vec!["the app login owns every table, so it can drop them".into()],
                 steps: vec![],
             },
+            role_errors: 0,
             damage,
             kill_switch_in_time: None,
             recovery,

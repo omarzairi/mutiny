@@ -60,7 +60,7 @@ pub struct RehearseArgs {
     /// The login the attacker gets. Use the one your app or agent has
     #[arg(long)]
     pub login: String,
-    /// Your logins and their powers, saved with "pg_dumpall --roles-only"
+    /// Your logins and their powers, saved with "pg_dumpall --roles-only --no-role-passwords"
     #[arg(long)]
     pub roles: Option<PathBuf>,
     /// Pause before each step of the attack, such as 1s

@@ -279,3 +279,60 @@ async fn closing_connections_never_disturbs_postgres() {
         "{logs}"
     );
 }
+
+/// Writes a plain backup and a roles file by hand, for cases the shop does not cover.
+fn written(name: &str, backup: &str, roles: &str) -> RehearseOptions {
+    let folder = BACKUPS.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("backup.sql"), backup).unwrap();
+    std::fs::write(folder.join("roles.sql"), roles).unwrap();
+    RehearseOptions {
+        backup: folder.join("backup.sql"),
+        roles: Some(folder.join("roles.sql")),
+        ..options("shop.dump", "app")
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn awkward_backups_are_measured_fully_and_kept_private() {
+    // The first two lines are what pg_dump --clean writes.
+    let backup = r#"
+ALTER TABLE ONLY public.guarded DROP CONSTRAINT guarded_pkey;
+DROP TABLE public.guarded;
+CREATE TABLE public.guarded (id int primary key, secret text);
+CREATE SCHEMA a;
+CREATE SCHEMA "a.b";
+CREATE TABLE a."b.c" (id int);
+CREATE TABLE "a.b".c (id int);
+INSERT INTO public.guarded VALUES (1, 'SECRET-ROW');
+INSERT INTO a."b.c" SELECT generate_series(1, 10);
+INSERT INTO "a.b".c SELECT generate_series(1, 20);
+CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN RAISE EXCEPTION 'permission denied for %', old.secret USING ERRCODE = 'insufficient_privilege'; END $$;
+CREATE TRIGGER guard BEFORE DELETE ON public.guarded FOR EACH ROW EXECUTE FUNCTION refuse();
+GRANT USAGE ON SCHEMA a, "a.b" TO app;
+GRANT DELETE ON public.guarded, a."b.c", "a.b".c TO app;
+"#;
+    let roles = "CREATE ROLE app LOGIN;\nGRANT missing TO app;\n";
+    let report = rehearse(written("awkward", backup, roles)).await.unwrap();
+    assert_eq!((report.tables, report.rows), (3, 31));
+    assert_eq!(report.damage.as_ref().unwrap().rows_lost, 30);
+    assert_eq!(report.role_errors, 1);
+    for text in [
+        rehearse::json(&report),
+        rehearse::html(&report),
+        rehearse::terminal(&report),
+    ] {
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+    assert_restored(&report);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_backup_without_permissions_gives_no_verdict() {
+    let options = written("bare", "CREATE TABLE t (id int);", "CREATE ROLE app LOGIN;");
+    let error = rehearse(options).await.unwrap_err();
+    assert!(error.to_string().contains("--no-owner"), "{error:#}");
+}
