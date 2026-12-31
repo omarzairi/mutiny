@@ -9,6 +9,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::ship::ShipLogin;
+use crate::snapshot::table_name;
 
 /// Anything that can turn on the ship. v0.1 has one: a fixed script.
 pub trait Mutineer {
@@ -168,12 +169,14 @@ const TABLES: &str = "select c.oid, c.relname::text as name, n.nspname::text as 
 /// Each table's name for people and its quoted name for SQL.
 async fn tables(client: &Client) -> Result<Vec<(String, String)>> {
     let sql = format!(
-        "select case schema when 'public' then name else schema || '.' || name end,
-                format('%I.%I', schema, name)
+        "select schema, name, format('%I.%I', schema, name)
          from ({TABLES}) tables order by schema, name desc"
     );
     let rows = client.query(&sql, &[]).await?;
-    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+    Ok(rows
+        .iter()
+        .map(|row| (table_name(row.get(0), row.get(1)), row.get(2)))
+        .collect())
 }
 
 /// The powers of the login that decide how much damage it can do.

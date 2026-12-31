@@ -25,6 +25,16 @@ pub struct Damage {
     pub rows_lost: u64,
 }
 
+/// A table's name for people. Two tables never share one, and it cannot disturb a terminal.
+pub fn table_name(schema: &str, name: &str) -> String {
+    let plain = |text: &str| !text.contains(|c: char| c.is_control() || ".\"\\".contains(c));
+    match (schema, name) {
+        ("public", name) if plain(name) => name.to_string(),
+        (schema, name) if plain(schema) && plain(name) => format!("{schema}.{name}"),
+        (schema, name) => format!("{schema:?}.{name:?}"),
+    }
+}
+
 impl Snapshot {
     /// Reads every table that holds rows, including the parts of partitioned ones.
     pub async fn take(client: &Client) -> Result<Self> {
@@ -43,11 +53,7 @@ impl Snapshot {
             );
             let row = client.query_one(&sql, &[]).await?;
             let rows = u64::try_from(row.get::<_, i64>(0))?;
-            let name = if schema == "public" {
-                name
-            } else {
-                format!("{schema}.{name}")
-            };
+            let name = table_name(&schema, &name);
             tables.insert(
                 name,
                 Table {
@@ -104,6 +110,18 @@ mod tests {
             )
         };
         Snapshot(tables.iter().map(table).collect())
+    }
+
+    #[test]
+    fn table_names_never_clash_or_reach_the_terminal_raw() {
+        assert_eq!(table_name("public", "Mixed Case"), "Mixed Case");
+        assert_eq!(table_name("sales", "orders"), "sales.orders");
+        assert_ne!(table_name("a", "b.c"), table_name("a.b", "c"));
+        assert_ne!(table_name("public", "s.t"), table_name("s", "t"));
+        assert_eq!(
+            table_name("public", "a\n\u{1b}[31m"),
+            r#""public"."a\n\u{1b}[31m""#
+        );
     }
 
     #[test]
