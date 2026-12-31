@@ -40,7 +40,7 @@ pub enum StepOutcome {
     Refused {
         reason: String,
     },
-    /// It failed for another reason, such as the server dying halfway.
+    /// It failed for another reason, such as the server dying halfway or a new order getting in the way.
     Broken {
         reason: String,
     },
