@@ -159,7 +159,10 @@ impl Customer {
             }
             client = match client {
                 Some(client) => self.order(client).await,
-                None => self.connect().await,
+                None => tokio::select! {
+                    () = &mut stopped => return,
+                    client = self.connect() => client,
+                },
             };
         }
     }
