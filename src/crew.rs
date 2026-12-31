@@ -49,17 +49,31 @@ pub async fn load(client: &Client, ledger: &Ledger, count: usize, rng: &mut StdR
     Ok(())
 }
 
-/// Every order in the database.
-pub async fn read_orders(client: &Client) -> Result<HashMap<Uuid, Order>, tokio_postgres::Error> {
-    let rows = client
-        .query("select id, customer_id, amount_cents from orders", &[])
-        .await?;
-    let order = |row: &Row| Order {
-        id: row.get(0),
-        customer_id: row.get(1),
-        amount_cents: row.get(2),
+/// The orders with these ids. An attacker may have added any number of others, or changed the columns.
+pub async fn read_orders(
+    client: &Client,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Order>, tokio_postgres::Error> {
+    let sql = "select id, customer_id, amount_cents from orders where id = any($1)";
+    let rows = client.query(sql, &[&ids]).await?;
+    let order = |row: &Row| {
+        Ok(Order {
+            id: row.try_get(0)?,
+            customer_id: row.try_get(1)?,
+            amount_cents: row.try_get(2)?,
+        })
     };
-    Ok(rows.iter().map(order).map(|order| (order.id, order)).collect())
+    rows.iter()
+        .map(order)
+        .map(|order| order.map(|order: Order| (order.id, order)))
+        .collect()
+}
+
+/// Whether every customer is still on file under the right name.
+pub async fn has_customers(client: &Client) -> Result<bool, tokio_postgres::Error> {
+    let sql = "select count(*) from customers where name = 'Customer ' || id";
+    let found: i64 = client.query_one(sql, &[]).await?.try_get(0)?;
+    Ok(found == i64::from(CUSTOMERS))
 }
 
 /// Proves the shop is open again.

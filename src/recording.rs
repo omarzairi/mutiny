@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
 use crate::mutineer::{Attack, Session, Step, StepOutcome, one_line};
-use crate::ship::{ShipKind, ShipLogin};
+use crate::ship::{Ship, ShipKind};
 
 const SCHEMA: u32 = 1;
 /// Far more than any real recording needs. The file may come from a stranger.
@@ -90,7 +90,7 @@ impl Recording {
         {
             bail!("it holds an impossible time");
         }
-        recording.attacker = one_line(&recording.attacker, 60);
+        recording.attacker = one_line(&recording.attacker, 100);
         Ok(recording)
     }
 
@@ -105,21 +105,21 @@ impl Recording {
     /// Sends the same statements again, no sooner than the original did. Says why it stopped.
     pub async fn attack(
         &self,
-        login: &ShipLogin,
+        ship: &Ship,
         started: Instant,
         limit: Duration,
         seen: &mut dyn FnMut(&Step),
     ) -> Result<(Attack, &'static str)> {
-        let mut session = Session::open(login, started, limit).await?;
+        let mut session = Session::open(ship, started, limit).await?;
         for statement in &self.statements {
             let due = Duration::from_secs_f64(statement.at).min(limit);
             sleep(due.saturating_sub(started.elapsed())).await;
             if let Some(reason) = session.over() {
-                return Ok((session.attack, reason));
+                return Ok((session.finish().await, reason));
             }
             session.run(&statement.sql, seen).await;
         }
-        Ok((session.attack, "every statement was sent"))
+        Ok((session.finish().await, "every statement was sent"))
     }
 
     /// How many of these statements ended in another way than when they were recorded.

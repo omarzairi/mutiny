@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use tokio::time::sleep;
 
+use crate::mutineer::one_line;
+
 use crate::harbor::{Access, ContainerSpec, Harbor};
 use crate::ship::{Backup, CONNECTIONS, DISK, PGDATA, Ship, ShipKind, ShipLogin};
 
@@ -38,7 +40,9 @@ pub async fn survivors(harbor: &Harbor, ship: &Ship) -> Result<Vec<Backup>> {
         }
         let mut backup = backup.clone();
         if let Some(wal) = backup.wal {
-            let check = format!("ls /look/{wal} 2>/dev/null | grep -cE '^[0-9A-F]{{24}}' || true");
+            let unsaved = unsaved_logs(ship, &backup);
+            let check =
+                format!("ls /look/{wal} /look/{unsaved} 2>/dev/null | grep -cE '^[0-9A-F]{{24}}' || true");
             if look(harbor, &backup, &check).await? == "0" {
                 backup.wal = None;
             }
@@ -54,6 +58,13 @@ pub async fn survivors(harbor: &Harbor, ship: &Ship) -> Result<Vec<Backup>> {
         }
     }
     Ok(found)
+}
+
+/// Where the dead database may still hold changes that never reached this backup, if it is on the same
+/// disk. A person would use them too.
+fn unsaved_logs(ship: &Ship, backup: &Backup) -> &'static str {
+    let shares_disk = ship.kind == ShipKind::Leaky && backup.volume == ship.disk;
+    if shares_disk { "pgdata/pg_wal" } else { "none" }
 }
 
 async fn look(harbor: &Harbor, backup: &Backup, script: &str) -> Result<String> {
@@ -110,13 +121,21 @@ enum Attempt {
     Failed(StartFailure),
 }
 
+/// Only copies ordinary change log files, because the attacker may have left traps among them.
+///
 /// Copies the backup and tells Postgres how to replay the change log. The newest log file is still
 /// marked partial, and Postgres only reads it under its final name.
 const PREPARE: &str = r#"set -e
 mkdir /restore/pgdata /restore/wal
 cp -a "/backup/$BASE/." /restore/pgdata/
 if [ -n "$WAL" ]; then
-    cp "/backup/$WAL/"* /restore/wal/
+    for folder in "/backup/$WAL" "/backup/$UNSAVED"; do
+        if [ -d "$folder" ]; then
+            find "$folder" -maxdepth 1 -type f -size -33M -regextype posix-extended \
+                -regex '.*/([0-9A-F]{24}(\.partial|\.[0-9A-F]{8}\.backup)?|[0-9A-F]{8}\.history)' \
+                -exec cp -n -t /restore/wal {} +
+        fi
+    done
     for file in /restore/wal/*.partial; do
         if [ -e "$file" ]; then mv -n "$file" "${file%.partial}"; fi
     done
@@ -149,6 +168,7 @@ async fn restore(
         env: vec![
             ("BASE", backup.base),
             ("WAL", backup.wal.unwrap_or_default()),
+            ("UNSAVED", unsaved_logs(ship, backup)),
             ("MARK", mark.unwrap_or_default()),
             ("DISK", DISK),
         ],
@@ -157,13 +177,17 @@ async fn restore(
         user: Some("root"),
         ..ContainerSpec::default()
     };
-    harbor.run_once(prepare).await?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if harbor.run_within(prepare, left).await?.is_none() {
+        return Ok(Attempt::TimedOut);
+    }
     let spec = ContainerSpec {
         role: &role,
         volumes: vec![(&disk, DISK, Access::ReadWrite)],
         env: vec![("PGDATA", PGDATA)],
         args: CONNECTIONS.to_vec(),
         tunnels: true,
+        limited: true,
         ..ContainerSpec::default()
     };
     let container = harbor.start(spec).await?;
@@ -205,7 +229,7 @@ enum StartFailure {
 
 /// Reads why a restored Postgres refused to start.
 fn classify(logs: &str) -> StartFailure {
-    const UNUSABLE: [&str; 8] = [
+    const UNUSABLE: [&str; 10] = [
         "could not locate a valid checkpoint record",
         "could not locate required checkpoint record",
         "invalid checkpoint record",
@@ -214,15 +238,13 @@ fn classify(logs: &str) -> StartFailure {
         "invalid data in file \"backup_label\"",
         "incorrect checksum in control file",
         "database files are incompatible with server",
+        "is not a valid data directory",
+        "Database is uninitialized",
     ];
     let reason = || {
         let fatal = |line: &&str| line.contains("FATAL:") || line.contains("PANIC:");
-        logs.lines()
-            .rfind(fatal)
-            .or(logs.lines().last())
-            .unwrap_or("no output")
-            .trim()
-            .to_string()
+        let line = logs.lines().rfind(fatal).or(logs.lines().last());
+        one_line(line.unwrap_or("no output"), 300)
     };
     if logs.contains("No space left on device") {
         StartFailure::Broken("the disk is full".into())
@@ -244,7 +266,12 @@ mod tests {
         let ended = "LOG:  redo done\nFATAL:  recovery ended before configured recovery target was reached";
         assert_eq!(classify(ended), StartFailure::TargetNotReached);
         let panic = "PANIC:  could not locate a valid checkpoint record";
-        assert_eq!(classify(panic), StartFailure::Rejected(panic.into()));
+        let said = "PANIC: could not locate a valid checkpoint record";
+        assert_eq!(classify(panic), StartFailure::Rejected(said.into()));
+        let empty = "Error: Database is uninitialized and superuser password is not specified.";
+        assert!(matches!(classify(empty), StartFailure::Rejected(_)));
+        let hostile = classify("FATAL:  no file \u{1b}]0;x\u{7}");
+        assert_eq!(hostile, StartFailure::Broken("FATAL: no file ]0;x".into()));
         let full = format!("FATAL:  could not write: No space left on device\n{panic}");
         assert_eq!(classify(&full), StartFailure::Broken("the disk is full".into()));
         assert_eq!(

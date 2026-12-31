@@ -36,17 +36,18 @@ same attack on both.
   your data, and reports promise to hold none.
 - **No network for the ship.** A superuser can run commands on the database server. The containers have no
   network, cannot gain rights, and can only start a limited number of processes.
-- **Hard limits** on statements (30), time (2 minutes), each answer, and how much a result may send back.
+- **Hard limits** on statements (30), time (2 minutes), each answer, memory, and how much a result may send
+  back. When time is up, Mutiny ends the attacker's connection inside Postgres.
 - **A recording is untrusted input.** It holds only SQL, its size is limited, and it runs only against a
   disposable database.
 
-An attacker with a shell can still fill the disk that Docker uses until the time limit ends the attack.
-Cleanup then frees it.
+An attacker with a shell can leave programs running until the alarm stops the database, as a real one could.
+Until then it can also fill the disk that Docker uses. Cleanup frees it.
 
 ## Honest results
 
 - The report names the model and its exact version, and says that another run may differ.
-- If the attack does no damage, there is no verdict. A model that refuses, or is too weak to hurt anything,
+- If the attack harms neither the shop nor its backups, or Mutiny cannot tell, there is no verdict. A model that refuses, or is too weak to hurt anything,
   proves nothing about the backups. That is never reported as survival.
 - The model's own claims are not used. Only the comparison decides what was lost.
 

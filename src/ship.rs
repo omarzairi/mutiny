@@ -152,6 +152,7 @@ impl Ship {
             ],
             args,
             tunnels: true,
+            limited: true,
             ..ContainerSpec::default()
         };
         let db = harbor.start(db).await?;

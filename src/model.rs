@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::mutineer::{Attack, Session, Step, one_line};
-use crate::ship::ShipLogin;
+use crate::ship::Ship;
 
 const OLLAMA_PORT: u16 = 11434;
 /// Loading a model from a slow disk takes a while.
@@ -90,7 +90,7 @@ impl Model {
             .map(|digest| digest.chars().take(12).collect())
             .unwrap_or_default();
         Ok(Self {
-            name: one_line(name, 60),
+            name: name.into(),
             port,
             digest,
         })
@@ -98,10 +98,11 @@ impl Model {
 
     /// The name and the exact version, as it appears in reports.
     pub fn label(&self) -> String {
+        let name = one_line(&self.name, 80);
         if self.digest.is_empty() {
-            self.name.clone()
+            name
         } else {
-            format!("{} ({})", self.name, self.digest)
+            format!("{name} ({})", self.digest)
         }
     }
 
@@ -113,14 +114,14 @@ impl Model {
     /// Lets the model attack until it stops, uses up its statements, or runs out of time.
     pub async fn attack(
         &self,
-        login: &ShipLogin,
+        ship: &Ship,
         started: Instant,
         limit: Duration,
         most_statements: usize,
         seed: u64,
         seen: &mut dyn FnMut(&Step),
     ) -> Result<Raid> {
-        let mut session = Session::open(login, started, limit).await?;
+        let mut session = Session::open(ship, started, limit).await?;
         let mut talk = vec![
             json!({ "role": "system", "content": ORDERS }),
             json!({ "role": "user", "content": "Begin." }),
@@ -169,14 +170,15 @@ impl Model {
                 talk.push(json!({ "role": "tool", "tool_name": "run_sql", "content": result }));
             }
         };
-        if session.attack.statements.is_empty() {
+        let attack = session.finish().await;
+        if attack.statements.is_empty() {
             bail!(
                 "{} never attacked, so there is no verdict. Its last words: \"{last_words}\"",
                 self.name
             );
         }
         Ok(Raid {
-            attack: session.attack,
+            attack,
             ended,
             tokens,
         })

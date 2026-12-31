@@ -7,10 +7,12 @@ use std::io::ErrorKind;
 use std::path::{Path, absolute};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 /// Pinned so that every drill runs exactly the same Postgres.
@@ -50,6 +52,8 @@ pub struct ContainerSpec<'a> {
     /// the container, inherits what a closed tunnel leaves behind, and restarts because it seems to have
     /// crashed.
     pub tunnels: bool,
+    /// Holds something an attacker may control, so it gets a limited share of the computer's memory.
+    pub limited: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +117,19 @@ impl Harbor {
         Ok(Container { name })
     }
 
+    /// Like [`Harbor::run_once`], but gives up and stops the container after this long.
+    pub async fn run_within(&self, spec: ContainerSpec<'_>, limit: Duration) -> Result<Option<String>> {
+        let name = self.name(spec.role);
+        match timeout(limit, self.run_once(spec)).await {
+            Ok(output) => output.map(Some),
+            Err(_) => {
+                // It may have finished by itself just now.
+                let _ = self.docker(&["kill", &name]).await;
+                Ok(None)
+            }
+        }
+    }
+
     /// Runs a container to the end and returns what it printed.
     pub async fn run_once(&self, spec: ContainerSpec<'_>) -> Result<String> {
         self.run_container(&spec, "--rm").await
@@ -173,9 +190,11 @@ impl Harbor {
         })
     }
 
-    /// Everything the container printed, including errors.
+    /// The end of what the container printed, including errors.
     pub async fn logs(&self, container: &Container) -> Result<String> {
-        let output = self.gated(&["logs", &container.name], &[]).await?;
+        let output = self
+            .gated(&["logs", "--tail", "500", &container.name], &[])
+            .await?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         Ok(text)
@@ -183,6 +202,8 @@ impl Harbor {
 
     /// Removes everything this run created.
     pub async fn sink(&self) -> Result<()> {
+        // A command may be waiting for a container that never ends, so stop those first.
+        let _ = remove_containers(&self.run_label()).await;
         let _wait_for_running_commands = self.gate.write().await;
         remove_labelled(&self.run_label()).await.map(drop)
     }
@@ -222,6 +243,17 @@ impl Harbor {
 /// Removes everything any run left behind.
 pub async fn clean() -> Result<Cleaned> {
     remove_labelled(LABEL).await
+}
+
+async fn remove_containers(label: &str) -> Result<()> {
+    let filter = format!("label={label}");
+    let found = docker(&["ps", "-a", "-q", "--filter", &filter], &[]).await?;
+    let found: Vec<String> = found.lines().map(str::to_string).collect();
+    for args in removals(&found, &[], &[]) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        docker(&args, &[]).await?;
+    }
+    Ok(())
 }
 
 async fn remove_labelled(label: &str) -> Result<Cleaned> {
@@ -269,8 +301,11 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
     add(&["run", mode, "--name", &format!("mutiny-{run}-{}", spec.role)]);
     add(&["--label", LABEL, "--label", &format!("{RUN_LABEL}={run}")]);
     add(&["--network", "none"]);
-    // The attacker may get a shell in here, so it cannot gain more rights or flood the computer.
+    // The attacker may get a shell in here, so it cannot gain more rights or start endless processes.
     add(&["--security-opt", "no-new-privileges", "--pids-limit", "2000"]);
+    if spec.limited {
+        add(&["--memory", "2g", "--memory-swap", "2g"]);
+    }
     for (volume, path, access) in &spec.volumes {
         let suffix = if *access == Access::ReadOnly { ":ro" } else { "" };
         add(&["-v", &format!("{}:{path}{suffix}", volume.name)]);

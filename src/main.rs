@@ -49,6 +49,13 @@ async fn run(args: RunArgs) -> Result<u8> {
         }
     }
     let limit = args.attack_limit;
+    let guest = args.model.is_some() || args.replay.is_some();
+    if guest && limit + args.alarm_delay >= args.max_downtime {
+        bail!(
+            "--attack-limit and --alarm-delay together must be shorter than --max-downtime, \
+             because the attack counts as downtime"
+        );
+    }
     let attacker = if let Some(name) = &args.model {
         Attacker::Model {
             model: Model::find(name).await?,

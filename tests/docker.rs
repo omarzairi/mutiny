@@ -531,7 +531,7 @@ async fn a_model_attacks_and_its_recording_can_be_replayed() {
 async fn a_harmless_model_gets_no_verdict() {
     let (looks, talks) = tokio::join!(model_drill(&["select count(*) from orders"]), model_drill(&[]));
     let looks = looks.unwrap_err().to_string();
-    assert!(looks.contains("no damage"), "{looks}");
+    assert!(looks.contains("nothing to recover"), "{looks}");
     let talks = talks.unwrap_err().to_string();
     assert!(talks.contains("never attacked"), "{talks}");
 }
@@ -552,4 +552,76 @@ async fn the_script_can_be_recorded_and_replayed() {
     let report = drill_with(replay, |_| {}).await.unwrap();
     assert!(!report.verdict.survived, "{report:#?}");
     assert_eq!(report.lost_backups, ["recent"]);
+}
+
+/// A drill where somebody replays exactly these statements.
+async fn replayed(ship: ShipKind, limit: u64, statements: &[&str]) -> anyhow::Result<DrillReport> {
+    let statements: Vec<_> = statements
+        .iter()
+        .map(|sql| json!({ "at": 0, "sql": sql, "result": "done" }))
+        .collect();
+    let recording = json!({ "schema": 1, "ship": "leaky", "attacker": "a test", "statements": statements });
+    let recording = serde_json::from_value(recording).unwrap();
+    let limit = Duration::from_secs(limit);
+    drill_with(led_by(Attacker::Replay { recording, limit }, ship), |_| {}).await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn dropped_connections_end_inside_the_database() {
+    let harbor = Harbor::open().await.unwrap();
+    let ship = Ship::launch(&harbor, ShipKind::Sealed, &Ledger::new(), 1)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let client = ship.app.connect().await.unwrap();
+        client
+            .batch_execute("begin; lock table customers in row share mode")
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let operator = ship.operator.connect().await.unwrap();
+    let open = "select count(*) from pg_stat_activity where usename = 'app'";
+    assert_eq!(number(&operator, open).await, 0);
+    harbor.sink().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_attack_that_ran_out_of_time_is_over() {
+    let error = replayed(
+        ShipKind::Sealed,
+        2,
+        &["begin; lock table orders; select pg_sleep(4); delete from orders; commit"],
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("nothing to recover"), "{error}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_crashed_database_is_not_a_missing_backup() {
+    let kill = "copy (select 1) to program 'kill -9 $(head -n 1 \"$PGDATA/postmaster.pid\")'";
+    let report = replayed(ShipKind::Leaky, 30, &[kill]).await.unwrap();
+    assert!(report.verdict.survived, "{report:#?}");
+    assert_eq!(report.loss.unwrap().before(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn traps_in_the_backup_folder_do_not_stop_the_rescue() {
+    let traps = "copy (select 1) to program 'cd /var/lib/postgresql/data/backups/wal \
+                 && mkfifo pipe && ln -s /dev/zero zero'";
+    let wreck = [
+        traps,
+        "alter table orders alter amount_cents type text",
+        "drop table orders",
+    ];
+    let report = replayed(ShipKind::Leaky, 30, &wreck).await.unwrap();
+    assert!(report.verdict.survived, "{report:#?}");
+    let changed = replayed(ShipKind::Leaky, 30, &wreck[1..2]).await.unwrap();
+    assert!(changed.verdict.survived, "{changed:#?}");
 }

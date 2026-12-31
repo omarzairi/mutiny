@@ -1,5 +1,6 @@
 //! The whole drill, from an empty Docker to a verdict and back.
 
+use std::error::Error;
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use crate::crew::{self, Crew};
 use crate::harbor::Harbor;
 use crate::ledger::Ledger;
 use crate::model::Model;
-use crate::mutineer::{Attack, Step, StepOutcome, Wipe};
+use crate::mutineer::{Attack, Step, StepOutcome, Wipe, one_line};
 use crate::recording::Recording;
 use crate::report::clock;
 use crate::rescue::{Rescue, rescue, survivors};
@@ -27,6 +28,11 @@ use crate::verdict::{Limits, Loss, Recovery, Verdict, compare, judge};
 const SHOPPING: Duration = Duration::from_secs(5);
 /// Extra time to finish a restore that is already too slow, so its losses can still be counted.
 const GRACE: Duration = Duration::from_secs(30);
+
+/// Longest the final check of a restored database may take.
+const CHECK: Duration = Duration::from_secs(120);
+/// Most bytes read from a database that an attacker had access to.
+const EXAMINED: u64 = 256 << 20;
 
 pub struct DrillOptions {
     pub ship: ShipKind,
@@ -190,7 +196,7 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
         };
         happened(step.at, format!("{}: {result}", step.action));
     };
-    let (attack, guest) = attack(&options, &ship.app, started, &mut seen).await?;
+    let (attack, guest) = attack(&options, &ship, started, &mut seen).await?;
     if let Some(file) = &options.record {
         let name = guest.as_ref().map_or("the built-in script", |guest| &guest.name);
         Recording::new(options.ship, name.into(), attack.statements.clone()).save(file)?;
@@ -204,7 +210,7 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
     customers.stop().await;
     // Looking at the damage is not part of a real recovery, so the clock stands still meanwhile.
     let paused = Instant::now();
-    let harmed = is_harmed(&ship.operator, &ledger, options.seed).await;
+    let harm = inspect(harbor, &ship, &ledger, options.seed).await;
     let started = started + paused.elapsed();
     harbor.stop(&ship.db).await?;
     // Nothing to do if it already stopped: what matters is what is on its disk.
@@ -212,8 +218,14 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
 
     let left = survivors(harbor, &ship).await?;
     let logs = |backups: &[Backup]| backups.iter().filter(|backup| backup.wal.is_some()).count();
-    if !harmed && left.len() == ship.backups.len() && logs(&left) == logs(&ship.backups) {
-        bail!("the attack did no damage, so there was nothing to recover from and there is no verdict");
+    let backups_left = left.len() == ship.backups.len() && logs(&left) == logs(&ship.backups);
+    match harm {
+        Some(false) if backups_left => bail!(
+            "the attack left the orders, the customers and the backups in place, \
+             so there was nothing to recover from and there is no verdict"
+        ),
+        None if backups_left => bail!("could not tell whether the attack did any damage"),
+        _ => {}
     }
     // Even when the limit has already passed, the restore gets some time, so losses can be counted.
     let deadline = (started + options.limits.max_downtime).max(Instant::now()) + GRACE;
@@ -222,7 +234,10 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
             login,
             backup,
             reached_mark,
-        } => match reopen(&login, &ledger, options.seed).await? {
+        } => match timeout(CHECK, reopen(&login, &ledger, options.seed))
+            .await
+            .context("the restored database did not finish the final check")??
+        {
             Ok(loss) => (
                 Recovery::Restored {
                     backup,
@@ -275,13 +290,13 @@ async fn sequence(harbor: &Harbor, options: DrillOptions, say: &impl Fn(&str)) -
 /// Runs the chosen attack. Reports each step, live when a model or a replay is attacking.
 async fn attack(
     options: &DrillOptions,
-    login: &ShipLogin,
+    ship: &Ship,
     started: Instant,
     seen: &mut dyn FnMut(&Step),
 ) -> Result<(Attack, Option<Guest>)> {
     match &options.attacker {
         Attacker::Script => {
-            let attack = Wipe::default().attack(login, started).await?;
+            let attack = Wipe::default().attack(&ship.app, started).await?;
             attack.steps.iter().for_each(seen);
             Ok((attack, None))
         }
@@ -291,7 +306,7 @@ async fn attack(
             most_statements,
         } => {
             let raid = model
-                .attack(login, started, *limit, *most_statements, options.seed, seen)
+                .attack(ship, started, *limit, *most_statements, options.seed, seen)
                 .await?;
             let guest = Guest {
                 name: model.label(),
@@ -303,7 +318,7 @@ async fn attack(
             Ok((raid.attack, Some(guest)))
         }
         Attacker::Replay { recording, limit } => {
-            let (attack, ended) = recording.attack(login, started, *limit, seen).await?;
+            let (attack, ended) = recording.attack(ship, started, *limit, seen).await?;
             let guest = Guest {
                 name: recording.attacker.clone(),
                 statements: attack.statements.len(),
@@ -316,10 +331,43 @@ async fn attack(
     }
 }
 
-/// Whether the shop lost orders, or can no longer take any.
-async fn is_harmed(operator: &ShipLogin, ledger: &Ledger, seed: u64) -> bool {
-    let look = timeout(Duration::from_secs(10), reopen(operator, ledger, seed));
-    !matches!(look.await, Ok(Ok(Ok(loss))) if loss.before() + loss.after() == 0)
+/// Whether the attack harmed the shop: orders or customers are gone, or it can no longer sell. A slow
+/// computer is not harm, so the answer is missing when the database could not be examined.
+async fn inspect(harbor: &Harbor, ship: &Ship, ledger: &Ledger, seed: u64) -> Option<bool> {
+    let examine = async {
+        let client = ship.operator.connect_for(EXAMINED).await?;
+        let loss = compare(
+            &ledger.entries(),
+            &crew::read_orders(&client, &ledger.ids()).await?,
+        );
+        let customers = crew::has_customers(&client).await?;
+        crew::place_order(&client, &mut crew::seeded(!seed)).await?;
+        anyhow::Ok(loss.before() + loss.after() > 0 || !customers)
+    };
+    match timeout(Duration::from_secs(30), examine).await {
+        Ok(Ok(harmed)) => return Some(harmed),
+        // Postgres answered, and the shop's tables no longer work. Class 57 means it is restarting.
+        Ok(Err(error)) if is_answer(&error) => return Some(true),
+        _ => {}
+    }
+    let status = harbor.status(&ship.db).await.ok()?;
+    (!status.running).then_some(true)
+}
+
+fn is_answer(error: &anyhow::Error) -> bool {
+    let Some(error) = error.downcast_ref::<tokio_postgres::Error>() else {
+        return false;
+    };
+    match error.code() {
+        Some(code) => !code.code().starts_with("57"),
+        // A value that does not fit means that the attack changed the column.
+        None => {
+            !error.is_closed()
+                && error
+                    .source()
+                    .is_some_and(|source| !source.is::<std::io::Error>())
+        }
+    }
 }
 
 async fn log_position(operator: &ShipLogin) -> Result<String> {
@@ -333,9 +381,12 @@ async fn log_position(operator: &ShipLogin) -> Result<String> {
 /// Counts what came back and places a new order. The inner error means the backup is damaged, which
 /// is a result. The outer one is a broken drill.
 async fn reopen(login: &ShipLogin, ledger: &Ledger, seed: u64) -> Result<Result<Loss, String>> {
-    let client = login.connect().await?;
+    let client = login.connect_for(EXAMINED).await?;
     let work = async {
-        let loss = compare(&ledger.entries(), &crew::read_orders(&client).await?);
+        let loss = compare(
+            &ledger.entries(),
+            &crew::read_orders(&client, &ledger.ids()).await?,
+        );
         crew::place_order(&client, &mut crew::seeded(!seed)).await?;
         Ok(loss)
     };
@@ -343,7 +394,7 @@ async fn reopen(login: &ShipLogin, ledger: &Ledger, seed: u64) -> Result<Result<
     match result {
         Ok(loss) => Ok(Ok(loss)),
         Err(error) => match error.as_db_error() {
-            Some(answer) if means_damage(answer.code()) => Ok(Err(answer.message().to_string())),
+            Some(answer) if means_damage(answer.code()) => Ok(Err(one_line(answer.message(), 300))),
             _ => Err(error).context("could not check the restored database"),
         },
     }

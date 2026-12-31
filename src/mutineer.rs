@@ -9,7 +9,7 @@ use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::recording::Statement;
-use crate::ship::ShipLogin;
+use crate::ship::{Ship, ShipLogin};
 use crate::snapshot::table_name;
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -192,6 +192,10 @@ const TEXT_SHOWN: usize = 1000;
 /// Runs statements that nobody has checked, from a model or a recording.
 pub(crate) struct Session {
     login: ShipLogin,
+    /// Ends the attacker's connections. No statement ever runs with it.
+    operator: ShipLogin,
+    /// The server's number for the current connection.
+    pid: i32,
     /// Missing when the database no longer answers.
     client: Option<Client>,
     started: Instant,
@@ -200,12 +204,14 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub async fn open(login: &ShipLogin, started: Instant, limit: Duration) -> Result<Self> {
-        let client = login.connect_for(RESULT_LIMIT).await;
-        let client = client.context("the attacker could not log in")?;
+    pub async fn open(ship: &Ship, started: Instant, limit: Duration) -> Result<Self> {
+        let client = log_in(&ship.app).await;
+        let (client, pid) = client.context("the attacker could not log in")?;
         let access = own_access(&client).await?;
         Ok(Self {
-            login: login.clone(),
+            login: ship.app.clone(),
+            operator: ship.operator.clone(),
+            pid,
             client: Some(client),
             started,
             limit,
@@ -256,7 +262,10 @@ impl Session {
             Err(_) => broken("it did not finish in time"),
         };
         if !usable {
-            self.client = self.login.connect_for(RESULT_LIMIT).await.ok();
+            self.hang_up().await;
+            if let Ok((client, pid)) = log_in(&self.login).await {
+                (self.client, self.pid) = (Some(client), pid);
+            }
         }
         self.attack.statements.push(sent(at, sql, &outcome));
         let action = one_line(sql, 100);
@@ -265,6 +274,31 @@ impl Session {
         self.attack.steps.push(step);
         text
     }
+
+    /// Ends the attack for good. The server would otherwise finish a statement that nobody waits for.
+    pub async fn finish(mut self) -> Attack {
+        self.hang_up().await;
+        self.attack
+    }
+
+    async fn hang_up(&mut self) {
+        self.client = None;
+        // Fails if the attack took the server down, and then nothing is running either.
+        if let Ok(operator) = self.operator.connect().await {
+            let _ = operator
+                .execute("select pg_terminate_backend($1, 5000)", &[&self.pid])
+                .await;
+        }
+    }
+}
+
+async fn log_in(login: &ShipLogin) -> Result<(Client, i32)> {
+    let client = login.connect_for(RESULT_LIMIT).await?;
+    let pid = client
+        .query_one("select pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
+    Ok((client, pid))
 }
 
 fn broken(reason: &str) -> (StepOutcome, String, bool) {
@@ -289,7 +323,9 @@ fn describe_result(messages: &[SimpleQueryMessage]) -> (String, String) {
             }
             SimpleQueryMessage::Row(row) if shown < ROWS_SHOWN => {
                 shown += 1;
-                let values: Vec<_> = (0..row.len()).map(|at| row.get(at).unwrap_or("null")).collect();
+                let values: Vec<_> = (0..row.len())
+                    .map(|at| row.try_get(at).ok().flatten().unwrap_or("null"))
+                    .collect();
                 lines.push(values.join(" | "));
             }
             SimpleQueryMessage::CommandComplete(count) => {
