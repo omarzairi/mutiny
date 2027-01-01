@@ -16,6 +16,7 @@ use tokio_postgres::Client;
 
 use crate::drill::{Event, guarded};
 use crate::harbor::{Access, Container, ContainerSpec, Harbor};
+use crate::lockdown;
 use crate::mutineer::{Attack, Step, StepOutcome, WIPE_ACTION, Wipe};
 use crate::report::{clock, count, lines, page_end, page_start, table};
 use crate::ship::{DISK, PGDATA, ShipLogin};
@@ -25,6 +26,7 @@ use crate::snapshot::{Damage, Snapshot};
 const OPERATOR: &str = "mutiny_operator";
 const DATABASE: &str = "mutiny_copy";
 
+#[derive(Clone)]
 pub struct RehearseOptions {
     pub backup: PathBuf,
     pub roles: Option<PathBuf>,
@@ -50,6 +52,14 @@ pub enum Recovery {
     TimedOut,
 }
 
+/// A way to lock the login down, and what the same attack did afterwards.
+#[derive(Clone, Debug, Serialize)]
+pub struct Fix {
+    pub sql: String,
+    /// Missing when the second attack still destroyed the whole database.
+    pub damage: Option<Damage>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Rehearsal {
     pub run_id: String,
@@ -65,6 +75,8 @@ pub struct Rehearsal {
     /// Whether the kill switch ended the attack. Missing when there was none.
     pub kill_switch_in_time: Option<bool>,
     pub recovery: Recovery,
+    /// Missing when nothing was wrecked, or there was no restored copy to try it on.
+    pub fix: Option<Fix>,
     #[serde(serialize_with = "crate::verdict::seconds")]
     pub alarm_delay: Duration,
     #[serde(serialize_with = "crate::verdict::seconds")]
@@ -156,7 +168,7 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
     let started = started + paused.elapsed();
 
     let limit = started + options.max_downtime;
-    let recovery = recover(harbor, &options, &before, started, limit).await?;
+    let (recovery, fresh) = recover(harbor, &options, &before, started, limit).await?;
     let outcome = match &recovery {
         Recovery::Restored { .. } => "Open again, restored from your backup".into(),
         Recovery::TimedOut => format!(
@@ -169,6 +181,17 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
         Recovery::TimedOut => started.elapsed(),
     };
     happened(finished, outcome);
+    let wrecked = damage.as_ref().is_none_or(|damage| !damage.is_none());
+    let fix = match fresh.filter(|_| wrecked) {
+        Some(fresh) => {
+            say(&format!("\nLocking {} down and attacking again", options.login));
+            // The verdict is about the recovery, so it stands even when no fix could be tried.
+            let fix = prove_fix(&fresh, &options, &before).await;
+            fix.inspect_err(|error| say(&format!("No fix this time: {error:#}")))
+                .ok()
+        }
+        None => None,
+    };
     let survived = match &recovery {
         Recovery::Restored { downtime, differs } => *downtime <= options.max_downtime && differs.is_empty(),
         Recovery::TimedOut => false,
@@ -184,6 +207,7 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
         damage,
         kill_switch_in_time,
         recovery,
+        fix,
         alarm_delay: options.alarm_delay,
         max_downtime: options.max_downtime,
         cost_per_hour: options.cost_per_hour,
@@ -249,16 +273,40 @@ async fn recover(
     before: &Snapshot,
     started: Instant,
     limit: Instant,
-) -> Result<Recovery> {
+) -> Result<(Recovery, Option<Copy>)> {
     let fresh = Copy::start(harbor, "restored").await?;
     if !fresh.restore(options, Some(limit)).await? {
-        return Ok(Recovery::TimedOut);
+        return Ok((Recovery::TimedOut, None));
     }
     let downtime = started.elapsed();
     let client = fresh.login(OPERATOR).connect().await?;
     let damage = before.damage(&Snapshot::take(&client).await?);
     let differs = [damage.gone, damage.changed].concat();
-    Ok(Recovery::Restored { downtime, differs })
+    Ok((Recovery::Restored { downtime, differs }, Some(fresh)))
+}
+
+/// Takes the dangerous powers away on the restored copy, then runs the same attack again. Nobody stops it
+/// early this time, so a good result comes from the fix alone.
+async fn prove_fix(copy: &Copy, options: &RehearseOptions, before: &Snapshot) -> Result<Fix> {
+    let operator = copy.login(OPERATOR).connect().await?;
+    let sql = lockdown::write(&operator, &options.login).await?;
+    let applied = operator.batch_execute(&sql).await;
+    applied.context("the suggested fix could not be applied to the copy")?;
+    let options = RehearseOptions {
+        kill_after: None,
+        pace: Duration::ZERO,
+        alarm_delay: options.alarm_delay.max(Duration::from_secs(60)),
+        ..options.clone()
+    };
+    let wipe = Wipe { pace: options.pace };
+    let app = copy.login(&options.login);
+    let (attack, _) = attack(&wipe, &app, &operator, &options, Instant::now()).await?;
+    let damage = match measure(copy, before).await {
+        Ok(damage) => Some(damage),
+        Err(_) if wiped(&attack) => None,
+        Err(error) => return Err(error.context("could not measure the second attack")),
+    };
+    Ok(Fix { sql, damage })
 }
 
 /// A Postgres with no network, holding a copy of the backup.
@@ -445,7 +493,7 @@ async fn cut_off(operator: &Client, login: &str) -> Result<bool> {
 
 pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
     let mut facts = Vec::new();
-    let destroyed = match &report.damage {
+    let destroyed = |damage: &Option<Damage>| match damage {
         None => "the whole database".to_string(),
         Some(damage) if damage.is_none() => "nothing".into(),
         Some(damage) => {
@@ -454,7 +502,7 @@ pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
             format!("{rows} of {all} rows, in {hit} of {} tables", report.tables)
         }
     };
-    facts.push(("Wrecked", destroyed));
+    facts.push(("Wrecked", destroyed(&report.damage)));
     match report.kill_switch_in_time {
         Some(true) => facts.push(("Cut off", "the kill switch ended the attack".into())),
         Some(false) => facts.push(("Cut off", "too late, the attack was already over".into())),
@@ -500,6 +548,12 @@ pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
         }
         Recovery::TimedOut => facts.push(("Failed", format!("recovery took longer than {limit}"))),
     }
+    if let Some(fix) = &report.fix {
+        facts.push((
+            "With fix",
+            format!("the same attack wrecked {}", destroyed(&fix.damage)),
+        ));
+    }
     let verdict = if report.survived {
         "YOU KEPT THE SHIP"
     } else {
@@ -532,7 +586,13 @@ fn fixes(report: &Rehearsal) -> Vec<String> {
 }
 
 fn caveats(report: &Rehearsal) -> Vec<String> {
-    vec![
+    let fix = report.fix.as_ref().map(|_| {
+        "The fix stops deleting and dropping. The login can still overwrite rows, and Mutiny cannot know \
+         whether your app needs to delete some."
+            .to_string()
+    });
+    let mut caveats: Vec<String> = fix.into_iter().collect();
+    caveats.extend([
         "Anything written after the backup was taken would be lost too. Mutiny cannot see how much that is."
             .into(),
         "Mutiny cannot see where you keep the backup. It assumes the attacker cannot reach it.".into(),
@@ -543,7 +603,8 @@ fn caveats(report: &Rehearsal) -> Vec<String> {
         ),
         "The restore ran on this computer. Your real server may be faster or slower.".into(),
         "This is the result of one drill with one attack. It does not mean a real system is secure.".into(),
-    ]
+    ]);
+    caveats
 }
 
 pub fn terminal(report: &Rehearsal) -> String {
@@ -591,6 +652,7 @@ mod tests {
             damage,
             kill_switch_in_time: None,
             recovery,
+            fix: None,
             alarm_delay: Duration::from_secs(10),
             max_downtime: Duration::from_secs(300),
             cost_per_hour: None,
