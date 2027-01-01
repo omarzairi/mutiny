@@ -159,7 +159,10 @@ impl Harbor {
     /// Opens a connection to Postgres in a container that has no network. It travels through docker
     /// itself, over the returned process's input and output.
     pub fn tunnel(&self, container: &Container) -> Result<Child> {
-        const RELAY: &str = "exec 3<>/dev/tcp/127.0.0.1/5432 4<&0; cat <&4 >&3 & cat <&3; kill $!";
+        // Ends as soon as either side does. Otherwise a tunnel that is killed would leave its session open
+        // in the database, still holding its locks.
+        const RELAY: &str =
+            "exec 3<>/dev/tcp/127.0.0.1/5432 4<&0; cat <&4 >&3 & cat <&3 & wait -n; kill $(jobs -p)";
         command(&["exec", "-i", &container.name, "bash", "-c", RELAY], &[])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
