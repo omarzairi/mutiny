@@ -25,6 +25,8 @@ use crate::snapshot::{Damage, Snapshot};
 /// Named so that it cannot clash with a role in the backup.
 const OPERATOR: &str = "mutiny_operator";
 const DATABASE: &str = "mutiny_copy";
+/// The attack after the fix has to finish, because one that was stopped early proves nothing.
+const SECOND_ATTACK_LIMIT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 pub struct RehearseOptions {
@@ -58,6 +60,8 @@ pub struct Fix {
     pub sql: String,
     /// Missing when the second attack still destroyed the whole database.
     pub damage: Option<Damage>,
+    /// Tables whose rows the login can still overwrite. The attack only deletes, so it does not show this.
+    pub overwritable: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -292,21 +296,32 @@ async fn prove_fix(copy: &Copy, options: &RehearseOptions, before: &Snapshot) ->
     let sql = lockdown::write(&operator, &options.login).await?;
     let applied = operator.batch_execute(&sql).await;
     applied.context("the suggested fix could not be applied to the copy")?;
+    let overwritable = lockdown::overwritable(&operator, &options.login).await?;
     let options = RehearseOptions {
         kill_after: None,
         pace: Duration::ZERO,
-        alarm_delay: options.alarm_delay.max(Duration::from_secs(60)),
+        alarm_delay: SECOND_ATTACK_LIMIT,
         ..options.clone()
     };
     let wipe = Wipe { pace: options.pace };
     let app = copy.login(&options.login);
-    let (attack, _) = attack(&wipe, &app, &operator, &options, Instant::now()).await?;
+    let (attack, cut_off_at) = attack(&wipe, &app, &operator, &options, Instant::now()).await?;
+    if cut_off_at.is_some() {
+        bail!(
+            "the second attack was still going after {}, so it proves nothing",
+            clock(SECOND_ATTACK_LIMIT)
+        );
+    }
     let damage = match measure(copy, before).await {
         Ok(damage) => Some(damage),
         Err(_) if wiped(&attack) => None,
         Err(error) => return Err(error.context("could not measure the second attack")),
     };
-    Ok(Fix { sql, damage })
+    Ok(Fix {
+        sql,
+        damage,
+        overwritable,
+    })
 }
 
 /// A Postgres with no network, holding a copy of the backup.
@@ -491,6 +506,16 @@ async fn cut_off(operator: &Client, login: &str) -> Result<bool> {
     Ok(ended.iter().any(|row| row.get(0)))
 }
 
+impl Rehearsal {
+    fn tables_of(&self, part: usize) -> String {
+        if part == self.tables {
+            "every table".into()
+        } else {
+            format!("{part} of {} tables", self.tables)
+        }
+    }
+}
+
 pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
     let mut facts = Vec::new();
     let destroyed = |damage: &Option<Damage>| match damage {
@@ -553,6 +578,10 @@ pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
             "With fix",
             format!("the same attack wrecked {}", destroyed(&fix.damage)),
         ));
+        if fix.overwritable > 0 {
+            let tables = report.tables_of(fix.overwritable);
+            facts.push(("Exposed", format!("it can overwrite the rows of {tables}")));
+        }
     }
     let verdict = if report.survived {
         "YOU KEPT THE SHIP"
@@ -683,6 +712,26 @@ mod tests {
         assert_eq!(
             fixes(&report),
             ["Let a separate login own the tables, so the app's login cannot drop them."]
+        );
+    }
+
+    #[test]
+    fn the_fix_never_hides_what_is_still_possible() {
+        let recovery = Recovery::Restored {
+            downtime: Duration::from_secs(61),
+            differs: vec![],
+        };
+        let mut report = report(None, recovery);
+        report.fix = Some(Fix {
+            sql: String::new(),
+            damage: Some(Damage::default()),
+            overwritable: 2,
+        });
+        let text = terminal(&report);
+        assert!(text.contains("the same attack wrecked nothing"), "{text}");
+        assert!(
+            text.contains("it can overwrite the rows of 2 of 3 tables"),
+            "{text}"
         );
     }
 

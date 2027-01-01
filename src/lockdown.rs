@@ -63,3 +63,13 @@ pub async fn write(operator: &Client, login: &str) -> Result<String> {
     sql += "commit;\n";
     Ok(sql)
 }
+
+/// How many tables hold rows that the login can still overwrite.
+pub async fn overwritable(operator: &Client, login: &str) -> Result<usize> {
+    let sql = "select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
+               where c.relkind = 'r' and n.nspname <> 'information_schema' and n.nspname !~ '^pg_'
+                 and has_schema_privilege($1, n.oid, 'usage')
+                 and has_any_column_privilege($1, c.oid, 'update')";
+    let tables: i64 = operator.query_one(sql, &[&login]).await?.try_get(0)?;
+    Ok(usize::try_from(tables)?)
+}
