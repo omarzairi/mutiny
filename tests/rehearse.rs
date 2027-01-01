@@ -79,6 +79,7 @@ fn options(backup: &str, login: &str) -> RehearseOptions {
         backup: BACKUPS.join(backup),
         roles: Some(BACKUPS.join("roles.sql")),
         login: login.into(),
+        backup_on_server: false,
         pace: Duration::ZERO,
         kill_after: None,
         alarm_delay: Duration::from_secs(1),
@@ -154,6 +155,33 @@ async fn a_superuser_wrecks_everything_and_plain_backups_restore() {
         .as_ref()
         .is_none_or(|damage| damage.rows_lost == 602);
     assert!(lost_all, "{report:#?}");
+    assert_restored(&report);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_backup_on_the_server_dies_with_it() {
+    let report = rehearse(RehearseOptions {
+        backup_on_server: true,
+        ..options("plain.sql", "Odd Name")
+    });
+    let report = report.await.unwrap();
+    assert_eq!(report.backup_survived, Some(false), "{report:#?}");
+    assert_eq!(report.recovery, Recovery::NoBackup);
+    assert!(!report.survived);
+    assert_locked_down(&report);
+    assert_eq!(report.fix.unwrap().backup_survived, Some(true));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_limited_login_cannot_reach_a_backup_on_the_server() {
+    let report = rehearse(RehearseOptions {
+        backup_on_server: true,
+        ..options("shop.dump", "app")
+    });
+    let report = report.await.unwrap();
+    assert_eq!(report.backup_survived, Some(true), "{report:#?}");
     assert_restored(&report);
 }
 

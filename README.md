@@ -109,7 +109,28 @@ With fix  the same attack wrecked nothing
 The login can still read, add and change rows, so it could still overwrite them. Mutiny cannot know whether
 your app needs to delete some, so read the file before you use it.
 
-It reads backups made by `pg_dump` from Postgres 17 or older. Extensions outside the standard Postgres
+### Is your backup on the same server?
+
+Many backups sit right next to the database they protect. Add `--backup-on-server`, and Mutiny puts yours there
+too, for the attacker to find. This is the same million-row backup, with a login that is a superuser:
+
+```text
+00:00  The agent turns, logged in as shop_app
+00:00  Drop table orders: done
+00:01  Drop table customers: done
+00:01  Drop table audit_log: done
+00:01  Search the server for backups: done
+00:01  Delete the backup /var/backups/postgres/backup.dump: done
+00:02  Wipe the database's disk: done
+00:10  Alarm raised (assumed 10s after the attack began)
+00:10  Nothing to restore from: the attack destroyed the backup too
+
+Wrecked   the whole database
+Backup    on the same server, and the attack destroyed it
+With fix  the same attack wrecked nothing, and the backup survived
+```
+
+Mutiny reads backups made by `pg_dump` from Postgres 17 or older. Extensions outside the standard Postgres
 image are not supported. The [v0.2 design](docs/design-v0.2.md) lists the other limits.
 
 ## In your pipeline
