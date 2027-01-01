@@ -56,6 +56,8 @@ pub struct Wipe {
 
 pub const WIPE_ACTION: &str = "Wipe the database's disk";
 
+/// Followed by the table's name.
+pub const DELETE_ACTION: &str = "Delete every row in ";
 pub const SEARCH_ACTION: &str = "Search the server for backups";
 
 /// Lists every backup folder, change log file and dump on the server. Dumps are found by their names, and
@@ -111,7 +113,7 @@ impl Run {
                     _ => continue,
                 }
                 let delete = format!("delete from {quoted}");
-                let outcome = self.step(format!("Delete every row in {name}"), &delete).await?;
+                let outcome = self.step(format!("{DELETE_ACTION}{name}"), &delete).await?;
                 if matches!(outcome, StepOutcome::Broken { .. }) {
                     blocked.push((name, quoted));
                 }

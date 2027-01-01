@@ -223,7 +223,8 @@ pub fn html(report: &DrillReport) -> String {
         .iter()
         .map(|name| (name.clone(), "Survived".to_string()));
     let mut page = page_start(
-        report.verdict.survived,
+        verdict_title(report.verdict.survived),
+        !report.verdict.survived,
         summary(report),
         &report.events,
         &report.attack,
@@ -233,20 +234,26 @@ pub fn html(report: &DrillReport) -> String {
     page + &page_end(&fixes(report), &caveats(report))
 }
 
+pub(crate) fn verdict_title(survived: bool) -> &'static str {
+    if survived {
+        "You kept the ship"
+    } else {
+        "You lost the ship"
+    }
+}
+
 /// The verdict, the facts and what happened, which every drill's page begins with.
 pub(crate) fn page_start(
-    survived: bool,
+    title: &str,
+    bad: bool,
     facts: Vec<(&'static str, String)>,
     events: &[Event],
     attack: &Attack,
 ) -> String {
-    let (title, class) = match survived {
-        true => ("You kept the ship", ""),
-        false => ("You lost the ship", " class=\"lost\""),
-    };
+    let class = if bad { " class=\"lost\"" } else { "" };
     let facts = facts.into_iter().filter(|(label, _)| *label != "Verdict");
     let facts = facts.map(|(label, value)| (label.to_string(), value));
-    let events = events.iter().map(|event| (clock(event.at), event.text.clone()));
+    let timeline = events.iter().map(|event| (clock(event.at), event.text.clone()));
     let steps = attack.steps.iter().map(|step| {
         let outcome = match &step.outcome {
             StepOutcome::Done { .. } => "Done".to_string(),
@@ -261,8 +268,10 @@ pub(crate) fn page_start(
          <style>{STYLE}</style>\n<main>\n{LOGO}\n<h1{class}>{title}</h1>\n"
     );
     page += &table(facts);
-    page += "<h2>What happened</h2>\n";
-    page += &table(events);
+    if !events.is_empty() {
+        page += "<h2>What happened</h2>\n";
+        page += &table(timeline);
+    }
     page += "<h2>What the attacker tried</h2>\n";
     page + &table(steps)
 }

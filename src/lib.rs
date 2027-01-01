@@ -2,6 +2,7 @@ pub mod cli;
 pub mod crew;
 pub mod drill;
 pub mod harbor;
+pub mod inspect;
 pub mod ledger;
 pub mod lockdown;
 pub mod model;

@@ -18,12 +18,12 @@ use crate::drill::{Event, guarded};
 use crate::harbor::{Access, Container, ContainerSpec, Harbor, Volume};
 use crate::lockdown;
 use crate::mutineer::{Attack, SEARCH_ACTION, Step, StepOutcome, WIPE_ACTION, Wipe};
-use crate::report::{clock, count, lines, page_end, page_start, table};
+use crate::report::{clock, count, lines, page_end, page_start, table, verdict_title};
 use crate::ship::{DISK, PGDATA, ShipLogin};
 use crate::snapshot::{Damage, Snapshot};
 
 /// Named so that it cannot clash with a role in the backup.
-const OPERATOR: &str = "mutiny_operator";
+pub(crate) const OPERATOR: &str = "mutiny_operator";
 const DATABASE: &str = "mutiny_copy";
 /// The attack after the fix has to finish, because one that was stopped early proves nothing.
 const SECOND_ATTACK_LIMIT: Duration = Duration::from_secs(300);
@@ -109,7 +109,8 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
     }
     say("Restoring your backup into a disposable Postgres with no network");
     let copy = Copy::start(harbor, "copy").await?;
-    copy.restore(&options, None).await?;
+    copy.restore(&options.backup, options.roles.as_deref(), None)
+        .await?;
     let operator = copy.login(OPERATOR).connect().await?;
     check_login(&operator, &options.login).await?;
     let before = Snapshot::take(&operator).await?;
@@ -119,6 +120,11 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
         );
     }
     check_rights(&operator, &options.login).await?;
+    if before.rows() == 0 {
+        bail!(
+            "the backup holds no rows, so there is nothing to lose or restore. Use \"mutiny inspect\" instead."
+        );
+    }
     let role_errors = copy.role_errors().await?;
     let app = copy.login(&options.login);
     let planted = if options.backup_on_server {
@@ -213,7 +219,9 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
                 None => {
                     say("\nRestoring your own copy of the backup, to try a fix");
                     let fresh = Copy::start(harbor, "restored").await?;
-                    fresh.restore(&options, None).await?;
+                    fresh
+                        .restore(&options.backup, options.roles.as_deref(), None)
+                        .await?;
                     fresh
                 }
             };
@@ -286,7 +294,7 @@ async fn measure(copy: &Copy, before: &Snapshot) -> Result<Damage> {
     Ok(before.damage(&Snapshot::take(&client).await?))
 }
 
-fn wiped(attack: &Attack) -> bool {
+pub(crate) fn wiped(attack: &Attack) -> bool {
     let refused = |step: &Step| matches!(step.outcome, StepOutcome::Refused { .. });
     attack
         .steps
@@ -295,13 +303,13 @@ fn wiped(attack: &Attack) -> bool {
 }
 
 /// Whether the login got to run commands on the server, and not only inside the database.
-fn runs_commands(attack: &Attack) -> bool {
+pub(crate) fn runs_commands(attack: &Attack) -> bool {
     let searched =
         |step: &Step| step.action == SEARCH_ACTION && matches!(step.outcome, StepOutcome::Done { .. });
     attack.access.iter().any(|power| power.contains("superuser")) || attack.steps.iter().any(searched)
 }
 
-fn describe(step: &Step) -> String {
+pub(crate) fn describe(step: &Step) -> String {
     let result = match &step.outcome {
         StepOutcome::Done { .. } => "done",
         StepOutcome::Refused { .. } => "refused",
@@ -318,7 +326,10 @@ async fn recover(
     limit: Instant,
 ) -> Result<(Recovery, Option<Copy>)> {
     let fresh = Copy::start(harbor, "restored").await?;
-    if !fresh.restore(options, Some(limit)).await? {
+    if !fresh
+        .restore(&options.backup, options.roles.as_deref(), Some(limit))
+        .await?
+    {
         return Ok((Recovery::TimedOut, None));
     }
     let downtime = started.elapsed();
@@ -374,7 +385,7 @@ const SHELF: &str = "/var/backups/postgres";
 const PLANTED: &str = "/var/backups/postgres/backup.dump";
 
 /// A Postgres with no network, holding a copy of the backup.
-struct Copy {
+pub(crate) struct Copy {
     harbor: Harbor,
     container: Container,
     role: String,
@@ -383,7 +394,7 @@ struct Copy {
 }
 
 impl Copy {
-    async fn start(harbor: &Harbor, role: &str) -> Result<Self> {
+    pub async fn start(harbor: &Harbor, role: &str) -> Result<Self> {
         let disk = harbor.volume(&format!("{role}-disk")).await?;
         let shelf = harbor.volume(&format!("{role}-shelf")).await?;
         let password = uuid::Uuid::new_v4().simple().to_string();
@@ -423,7 +434,11 @@ impl Copy {
         Ok(copy)
     }
 
-    fn login(&self, user: &str) -> ShipLogin {
+    pub fn container(&self) -> &Container {
+        &self.container
+    }
+
+    pub fn login(&self, user: &str) -> ShipLogin {
         ShipLogin::inside(&self.harbor, &self.container, user, DATABASE)
     }
 
@@ -456,7 +471,7 @@ impl Copy {
     }
 
     /// How many lines of the roles file Postgres refused.
-    async fn role_errors(&self) -> Result<usize> {
+    pub async fn role_errors(&self) -> Result<usize> {
         let count = "cat /tmp/roles.errors 2>/dev/null || echo 0";
         let count = self
             .harbor
@@ -468,7 +483,7 @@ impl Copy {
     }
 
     /// Restores the backup, and says whether it finished before the limit.
-    async fn restore(&self, options: &RehearseOptions, limit: Option<Instant>) -> Result<bool> {
+    pub async fn restore(&self, backup: &Path, roles: Option<&Path>, limit: Option<Instant>) -> Result<bool> {
         let copy_in = async |file: &Path, inside| {
             let context = || format!("could not read {}", file.display());
             self.harbor
@@ -476,8 +491,8 @@ impl Copy {
                 .await
                 .with_context(context)
         };
-        copy_in(&options.backup, "/tmp/backup").await?;
-        if let Some(roles) = &options.roles {
+        copy_in(backup, "/tmp/backup").await?;
+        if let Some(roles) = roles {
             copy_in(roles, "/tmp/roles.sql").await?;
         }
         // Left running and checked on, so that Ctrl+C never has to wait for a long restore.
@@ -499,7 +514,7 @@ impl Copy {
                         .harbor
                         .exec(&self.container, "root", &["bash", "-c", log])
                         .await?;
-                    bail!("{}", explain(&log, options.roles.is_some()));
+                    bail!("{}", explain(&log, roles.is_some()));
                 }
             }
             if limit.is_some_and(|limit| Instant::now() > limit) {
@@ -545,7 +560,7 @@ fn explain(log: &str, has_roles: bool) -> String {
     text
 }
 
-async fn check_login(operator: &Client, login: &str) -> Result<()> {
+pub(crate) async fn check_login(operator: &Client, login: &str) -> Result<()> {
     if login == OPERATOR {
         bail!("\"{login}\" is Mutiny's own login. Use the one your app or agent has.");
     }
@@ -564,7 +579,7 @@ async fn check_login(operator: &Client, login: &str) -> Result<()> {
 }
 
 /// Stops when the login has no rights at all, because an attack that cannot do anything proves nothing.
-async fn check_rights(operator: &Client, login: &str) -> Result<()> {
+pub(crate) async fn check_rights(operator: &Client, login: &str) -> Result<()> {
     let sql =
         "select coalesce(bool_or(has_table_privilege($1, c.oid, 'select, insert, update, delete')), false)
                from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -765,7 +780,13 @@ pub fn json(report: &Rehearsal) -> String {
 }
 
 pub fn html(report: &Rehearsal) -> String {
-    let mut page = page_start(report.survived, summary(report), &report.events, &report.attack);
+    let mut page = page_start(
+        verdict_title(report.survived),
+        !report.survived,
+        summary(report),
+        &report.events,
+        &report.attack,
+    );
     if let Some(damage) = report.damage.as_ref().filter(|damage| !damage.is_none()) {
         let gone = damage.gone.iter().map(|name| (name.clone(), "Gone".to_string()));
         let changed = damage
