@@ -12,7 +12,7 @@ counts exactly what you lost. On your own backup it also writes a fix, then atta
 
 *A real run, with the long waits shortened. The tables, the backups and the restore are real too.*
 
-[Try it](#try-it) · [Two ships](#two-ships) · [Your own backup](#your-own-backup) · [In your pipeline](#in-your-pipeline) · [Safety](#safety)
+[Try it](#try-it) · [Two ships](#two-ships) · [What could it destroy?](#what-could-your-agent-destroy) · [Your own backup](#your-own-backup) · [In your pipeline](#in-your-pipeline) · [Safety](#safety)
 
 ## Why
 
@@ -76,6 +76,30 @@ separately, and `--max-lost-after` sets how many you accept.
 
 Each drill saves one page that explains the result and what to fix (`report.html`), and the same facts as
 data (`report.json`). Add `--cost-per-hour` to see what the downtime would cost you.
+
+## What could your agent destroy?
+
+Start here if you cannot share a backup. Mutiny needs only your table structure and your logins, with no
+customer data:
+
+```sh
+pg_dump --schema-only shop > tables.sql
+pg_dumpall --roles-only --no-role-passwords > roles.sql
+mutiny inspect tables.sql --roles roles.sql --login shop_app
+```
+
+It builds an empty copy with no network, attacks it with that login, writes `fix.sql`, and attacks again:
+
+```text
+It can    delete every row in 2 of 3 tables
+Because   the app login can delete the rows of 2 of 3 tables
+With fix  it can destroy nothing
+Exposed   it can still overwrite the rows of 2 of 3 tables
+Verdict   THIS LOGIN CAN WRECK YOUR DATABASE
+```
+
+The exit code is `1` when the login can destroy something, so a pipeline can stop a dangerous permission before
+it ships. It does not show whether you would get your data back. For that, rehearse with a real backup.
 
 ## Your own backup
 

@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use mutiny::harbor::{ContainerSpec, Harbor, IMAGE};
+use mutiny::inspect::{self, InspectOptions, Inspection};
 use mutiny::mutineer::StepOutcome;
 use mutiny::rehearse::{self, Recovery, Rehearsal, RehearseOptions};
 use tokio::io::AsyncWriteExt;
@@ -61,9 +62,10 @@ static BACKUPS: LazyLock<PathBuf> = LazyLock::new(|| {
     let script = "until pg_isready -q -h 127.0.0.1; do sleep 0.2; done; set -e; cd /tmp
         psql -q -U postgres -v ON_ERROR_STOP=1 -f shop.sql
         pg_dump -U postgres -Fc -f shop.dump; pg_dump -U postgres -Ft -f shop.tar
-        pg_dump -U postgres -f plain.sql; pg_dumpall -U postgres --roles-only -f roles.sql";
+        pg_dump -U postgres -f plain.sql; pg_dumpall -U postgres --roles-only -f roles.sql
+        pg_dump -U postgres --schema-only -f tables.sql";
     docker(&["exec", &name, "bash", "-c", script]);
-    for file in ["shop.dump", "shop.tar", "plain.sql", "roles.sql"] {
+    for file in ["shop.dump", "shop.tar", "plain.sql", "roles.sql", "tables.sql"] {
         docker(&[
             "cp",
             &format!("{name}:/tmp/{file}"),
@@ -374,4 +376,81 @@ async fn a_backup_without_permissions_gives_no_verdict() {
     let options = written("bare", "CREATE TABLE t (id int);", "CREATE ROLE app LOGIN;");
     let error = rehearse(options).await.unwrap_err();
     assert!(error.to_string().contains("--no-owner"), "{error:#}");
+}
+
+async fn inspect(structure: PathBuf, roles: Option<PathBuf>, login: &str) -> anyhow::Result<Inspection> {
+    let harbor = Harbor::open().await.unwrap();
+    let login = login.into();
+    let options = InspectOptions {
+        structure,
+        roles,
+        login,
+    };
+    let result = inspect::run(&harbor, options, |_| {}).await;
+    let filter = format!("label=io.github.omarzairi.mutiny.run={}", harbor.run_id());
+    assert_eq!(docker(&["ps", "-aq", "--filter", &filter]), "");
+    assert_eq!(docker(&["volume", "ls", "-q", "--filter", &filter]), "");
+    result
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_inspection_finds_the_danger_without_any_rows() {
+    let roles = Some(BACKUPS.join("roles.sql"));
+    let report = inspect(BACKUPS.join("tables.sql"), roles, "app").await.unwrap();
+    assert!(
+        report.reach.dropped.is_empty() && !report.reach.server,
+        "{report:#?}"
+    );
+    assert!(
+        report.reach.emptied.iter().eq(["customers", "sales.orders"]),
+        "{report:#?}"
+    );
+    let fix = report.fix.expect("a fix");
+    assert!(fix.reach.is_none(), "{fix:#?}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_inspection_shows_that_a_superuser_reaches_the_server() {
+    let roles = Some(BACKUPS.join("roles.sql"));
+    let report = inspect(BACKUPS.join("tables.sql"), roles, "Odd Name").await;
+    let report = report.unwrap();
+    assert!(
+        report.reach.server && report.reach.dropped.len() == 3,
+        "{report:#?}"
+    );
+    assert!(report.fix.expect("a fix").reach.is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_inspection_counts_partitions_and_clears_a_safe_login() {
+    let backup = "CREATE TABLE visits (day int) PARTITION BY RANGE (day);
+CREATE TABLE visits_1 PARTITION OF visits FOR VALUES FROM (0) TO (10);
+CREATE TABLE visits_2 PARTITION OF visits FOR VALUES FROM (10) TO (20);
+GRANT SELECT, UPDATE, DELETE ON visits TO app;
+GRANT SELECT ON visits TO reader;";
+    let options = written(
+        "parts",
+        backup,
+        "CREATE ROLE app LOGIN;\nCREATE ROLE reader LOGIN;",
+    );
+    let (app, reader) = tokio::join!(
+        inspect(options.backup.clone(), options.roles.clone(), "app"),
+        inspect(options.backup.clone(), options.roles.clone(), "reader"),
+    );
+    let (app, reader) = (app.unwrap(), reader.unwrap());
+    assert_eq!(app.tables, 2);
+    assert!(app.reach.emptied.iter().eq(["visits_1", "visits_2"]), "{app:#?}");
+    let fix = app.fix.expect("a fix");
+    assert!(fix.reach.is_none() && fix.overwritable == 2, "{fix:#?}");
+    assert!(reader.reach.is_none() && reader.fix.is_none(), "{reader:#?}");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_rehearsal_without_rows_is_never_called_harmless() {
+    let error = rehearse(options("tables.sql", "app")).await.unwrap_err();
+    assert!(error.to_string().contains("mutiny inspect"), "{error:#}");
 }

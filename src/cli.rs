@@ -21,6 +21,8 @@ pub enum Command {
     Run(RunArgs),
     /// Drill on a disposable copy of your own pg_dump backup, which has no network
     Rehearse(RehearseArgs),
+    /// Show what a login could destroy, from your tables and logins alone. It needs no customer data
+    Inspect(InspectArgs),
     /// Remove everything left by Mutiny, including drills that are still running
     Clean,
 }
@@ -63,6 +65,21 @@ pub struct RunArgs {
     /// Repeat a recorded attack instead of running the script
     #[arg(long, value_name = "FILE", conflicts_with = "model")]
     pub replay: Option<PathBuf>,
+    /// Folder for the report [default: mutiny-report-<run id>]
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct InspectArgs {
+    /// Your tables without their rows, saved with "pg_dump --schema-only"
+    pub structure: PathBuf,
+    /// The login to inspect. Use the one your app or agent has
+    #[arg(long)]
+    pub login: String,
+    /// Your logins and their powers, saved with "pg_dumpall --roles-only --no-role-passwords"
+    #[arg(long)]
+    pub roles: Option<PathBuf>,
     /// Folder for the report [default: mutiny-report-<run id>]
     #[arg(long)]
     pub out: Option<PathBuf>,

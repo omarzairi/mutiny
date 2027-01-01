@@ -5,9 +5,10 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use mutiny::cli::{Cli, Command, RehearseArgs, RunArgs};
+use mutiny::cli::{Cli, Command, InspectArgs, RehearseArgs, RunArgs};
 use mutiny::drill::{self, Attacker, DrillOptions};
 use mutiny::harbor::{self, Harbor};
+use mutiny::inspect::{self, InspectOptions};
 use mutiny::model::Model;
 use mutiny::recording::Recording;
 use mutiny::rehearse::{self, RehearseOptions};
@@ -25,6 +26,7 @@ async fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(args) => run(args).await,
         Command::Rehearse(args) => rehearse(args).await,
+        Command::Inspect(args) => inspect(args).await,
         Command::Clean => clean().await,
     };
     ExitCode::from(result.unwrap_or_else(|error| {
@@ -95,8 +97,29 @@ async fn run(args: RunArgs) -> Result<u8> {
     .await
 }
 
-async fn rehearse(args: RehearseArgs) -> Result<u8> {
-    for file in [Some(&args.backup), args.roles.as_ref()].into_iter().flatten() {
+async fn inspect(args: InspectArgs) -> Result<u8> {
+    check_files(&args.structure, args.roles.as_ref())?;
+    let options = InspectOptions {
+        structure: args.structure,
+        roles: args.roles,
+        login: args.login,
+    };
+    with_report(args.out, async |harbor| {
+        let report = inspect::run(harbor, options, show).await?;
+        Ok(Finished {
+            terminal: inspect::terminal(&report),
+            json: inspect::json(&report),
+            html: inspect::html(&report),
+            survived: report.reach.is_none(),
+            fix: report.fix.map(|fix| fix.sql),
+        })
+    })
+    .await
+}
+
+/// Finds the common mistakes before anything starts.
+fn check_files(backup: &PathBuf, roles: Option<&PathBuf>) -> Result<()> {
+    for file in [Some(backup), roles].into_iter().flatten() {
         if !file.is_file() {
             bail!("there is no file at {}", file.display());
         }
@@ -107,6 +130,11 @@ async fn rehearse(args: RehearseArgs) -> Result<u8> {
             bail!("{} is compressed with gzip. Decompress it first.", file.display());
         }
     }
+    Ok(())
+}
+
+async fn rehearse(args: RehearseArgs) -> Result<u8> {
+    check_files(&args.backup, args.roles.as_ref())?;
     if args.kill_after.is_some_and(|kill| kill >= args.alarm_delay) {
         bail!("--kill-after must be shorter than --alarm-delay, because the alarm ends the attack too");
     }
