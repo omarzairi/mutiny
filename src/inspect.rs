@@ -236,7 +236,10 @@ pub fn summary(report: &Inspection) -> Vec<(&'static str, String)> {
         ));
     }
     if let Some(fix) = &report.fix {
-        facts.push(("With fix", format!("it can {}", fix.reach.describe(report.tables))));
+        facts.push((
+            "With fix",
+            format!("it can {}", fix.reach.describe(report.tables)),
+        ));
         if fix.overwritable > 0 {
             facts.push((
                 "Exposed",
