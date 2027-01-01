@@ -73,6 +73,10 @@ impl Ledger {
         book.entries.push(Entry { order, state, phase });
     }
 
+    pub fn ids(&self) -> Vec<Uuid> {
+        self.entries().iter().map(|entry| entry.order.id).collect()
+    }
+
     fn book(&self) -> MutexGuard<'_, Book> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

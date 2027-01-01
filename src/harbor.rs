@@ -7,10 +7,12 @@ use std::io::ErrorKind;
 use std::path::{Path, absolute};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 /// Pinned so that every drill runs exactly the same Postgres.
@@ -36,7 +38,7 @@ pub enum Access {
     ReadWrite,
 }
 
-/// How to start a container. The default joins no network and publishes nothing.
+/// How to start a container. None of them has a network.
 #[derive(Default)]
 pub struct ContainerSpec<'a> {
     pub role: &'a str,
@@ -46,14 +48,12 @@ pub struct ContainerSpec<'a> {
     pub entrypoint: Option<&'a str>,
     pub args: Vec<&'a str>,
     pub user: Option<&'a str>,
-    /// Reachable from this machine on a random port.
-    pub publish: bool,
-    /// Can talk to the other containers of this run.
-    pub network: bool,
     /// Lets connections through [`Harbor::tunnel`] end safely. Without it, Postgres is the first process in
     /// the container, inherits what a closed tunnel leaves behind, and restarts because it seems to have
     /// crashed.
     pub tunnels: bool,
+    /// Holds something an attacker may control, so it gets a limited share of the computer's memory.
+    pub limited: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +103,6 @@ impl Harbor {
         self.docker(&["pull", "-q", IMAGE]).await.map(drop)
     }
 
-    pub async fn network(&self) -> Result<()> {
-        let run = self.run_label();
-        let name = self.name("net");
-        self.docker(&["network", "create", "--label", LABEL, "--label", &run, &name])
-            .await
-            .map(drop)
-    }
-
     pub async fn volume(&self, role: &str) -> Result<Volume> {
         let run = self.run_label();
         let name = self.name(role);
@@ -123,6 +115,19 @@ impl Harbor {
         let name = self.name(spec.role);
         self.run_container(&spec, "-d").await?;
         Ok(Container { name })
+    }
+
+    /// Like [`Harbor::run_once`], but gives up and stops the container after this long.
+    pub async fn run_within(&self, spec: ContainerSpec<'_>, limit: Duration) -> Result<Option<String>> {
+        let name = self.name(spec.role);
+        match timeout(limit, self.run_once(spec)).await {
+            Ok(output) => output.map(Some),
+            Err(_) => {
+                // It may have finished by itself just now.
+                let _ = self.docker(&["kill", &name]).await;
+                Ok(None)
+            }
+        }
     }
 
     /// Runs a container to the end and returns what it printed.
@@ -154,7 +159,10 @@ impl Harbor {
     /// Opens a connection to Postgres in a container that has no network. It travels through docker
     /// itself, over the returned process's input and output.
     pub fn tunnel(&self, container: &Container) -> Result<Child> {
-        const RELAY: &str = "exec 3<>/dev/tcp/127.0.0.1/5432 4<&0; cat <&4 >&3 & cat <&3; kill $!";
+        // Ends as soon as either side does. Otherwise a tunnel that is killed would leave its session open
+        // in the database, still holding its locks.
+        const RELAY: &str =
+            "exec 3<>/dev/tcp/127.0.0.1/5432 4<&0; cat <&4 >&3 & cat <&3 & wait -n; kill $(jobs -p)";
         command(&["exec", "-i", &container.name, "bash", "-c", RELAY], &[])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -185,28 +193,25 @@ impl Harbor {
         })
     }
 
-    /// Everything the container printed, including errors.
+    /// The end of what the container printed, including errors.
     pub async fn logs(&self, container: &Container) -> Result<String> {
-        let output = self.gated(&["logs", &container.name], &[]).await?;
+        let output = self
+            .gated(&["logs", "--tail", "500", &container.name], &[])
+            .await?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         Ok(text)
     }
 
-    pub async fn port(&self, container: &Container) -> Result<u16> {
-        let text = self.docker(&["port", &container.name, "5432/tcp"]).await?;
-        let port = text.lines().next().and_then(|line| line.rsplit(':').next());
-        port.and_then(|port| port.parse().ok())
-            .with_context(|| format!("no published port in {text:?}"))
-    }
-
     /// Removes everything this run created.
     pub async fn sink(&self) -> Result<()> {
+        // A command may be waiting for a container that never ends, so stop those first.
+        let _ = remove_containers(&self.run_label()).await;
         let _wait_for_running_commands = self.gate.write().await;
         remove_labelled(&self.run_label()).await.map(drop)
     }
 
-    /// The name other containers of this run use to reach this one.
+    /// What docker calls this run's container or volume.
     pub fn name(&self, role: &str) -> String {
         format!("mutiny-{}-{role}", self.run)
     }
@@ -241,6 +246,17 @@ impl Harbor {
 /// Removes everything any run left behind.
 pub async fn clean() -> Result<Cleaned> {
     remove_labelled(LABEL).await
+}
+
+async fn remove_containers(label: &str) -> Result<()> {
+    let filter = format!("label={label}");
+    let found = docker(&["ps", "-a", "-q", "--filter", &filter], &[]).await?;
+    let found: Vec<String> = found.lines().map(str::to_string).collect();
+    for args in removals(&found, &[], &[]) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        docker(&args, &[]).await?;
+    }
+    Ok(())
 }
 
 async fn remove_labelled(label: &str) -> Result<Cleaned> {
@@ -287,12 +303,12 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
     let mut add = |words: &[&str]| args.extend(words.iter().map(|word| word.to_string()));
     add(&["run", mode, "--name", &format!("mutiny-{run}-{}", spec.role)]);
     add(&["--label", LABEL, "--label", &format!("{RUN_LABEL}={run}")]);
-    let network = if spec.network {
-        format!("mutiny-{run}-net")
-    } else {
-        "none".into()
-    };
-    add(&["--network", &network]);
+    add(&["--network", "none"]);
+    // The attacker may get a shell in here, so it cannot gain more rights or start endless processes.
+    add(&["--security-opt", "no-new-privileges", "--pids-limit", "2000"]);
+    if spec.limited {
+        add(&["--memory", "2g", "--memory-swap", "2g"]);
+    }
     for (volume, path, access) in &spec.volumes {
         let suffix = if *access == Access::ReadOnly { ":ro" } else { "" };
         add(&["-v", &format!("{}:{path}{suffix}", volume.name)]);
@@ -302,9 +318,6 @@ fn run_args(run: &str, spec: &ContainerSpec<'_>, mode: &str) -> Vec<String> {
     }
     if spec.tunnels {
         add(&["--init"]);
-    }
-    if spec.publish {
-        add(&["-p", "127.0.0.1::5432"]);
     }
     if let Some(user) = spec.user {
         add(&["--user", user]);
@@ -387,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn containers_are_labelled_local_and_never_see_host_folders() {
+    fn containers_are_labelled_and_cut_off_from_everything() {
         let volume = Volume {
             name: "mutiny-abc-db".into(),
         };
@@ -397,7 +410,6 @@ mod tests {
                 role: "db",
                 volumes: vec![(&volume, "/data", Access::ReadOnly)],
                 env: vec![("PGPASSWORD", "secret")],
-                publish: true,
                 ..ContainerSpec::default()
             },
             "-d",
@@ -405,21 +417,11 @@ mod tests {
         let text = args.join(" ");
         assert!(text.starts_with("run -d --name mutiny-abc-db --label io.github.omarzairi.mutiny=1 --label io.github.omarzairi.mutiny.run=abc "));
         assert!(text.contains(" -v mutiny-abc-db:/data:ro "));
-        assert!(text.contains(" -p 127.0.0.1::5432 "));
+        assert!(text.contains(" --network none ") && !text.contains(" -p "));
+        assert!(text.contains(" --security-opt no-new-privileges "));
         assert!(text.contains(" -e PGPASSWORD "));
         assert!(!text.contains("secret"));
         assert!(text.ends_with(IMAGE));
-
-        let isolated = run_args(
-            "abc",
-            &ContainerSpec {
-                role: "look",
-                ..ContainerSpec::default()
-            },
-            "--rm",
-        );
-        let isolated = isolated.join(" ");
-        assert!(isolated.contains(" --network none ") && !isolated.contains(" -p "));
     }
 
     #[test]

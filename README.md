@@ -135,8 +135,8 @@ Mutiny is destructive by design, so it only attacks databases it created itself.
 - **Cleanup removes only what Mutiny made.** If a drill is killed halfway, `mutiny clean` removes what is
   left. It also stops any drill still running.
 
-The databases in the built-in drills use random passwords and are published on your own machine only. On
-Linux, Docker versions before 28 may still let others on the same local network reach them while a drill runs.
+The databases in the built-in drills have no network either. Nothing on your computer or beyond it can reach
+them, and an attacker who takes over the server has nowhere to go.
 
 ### What a pass means
 

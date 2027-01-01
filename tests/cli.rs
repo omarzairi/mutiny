@@ -79,3 +79,24 @@ fn a_compressed_backup_is_refused_with_advice() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Decompress"));
 }
+
+#[test]
+fn an_attack_must_leave_time_to_recover() {
+    let output = mutiny(&["run", "--replay", "missing.json", "--attack-limit", "5m"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--max-downtime"));
+}
+
+#[test]
+fn a_recording_is_checked_before_anything_starts() {
+    for (args, words) in [
+        (["run", "--replay", "missing.json"], "missing.json"),
+        (["run", "--replay", "Cargo.toml"], "not a recording"),
+        (["run", "--record", "Cargo.toml"], "already exists"),
+    ] {
+        let output = mutiny(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(said.contains(words), "{said}");
+    }
+}

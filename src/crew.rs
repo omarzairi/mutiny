@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::{Client, Row};
@@ -19,6 +19,8 @@ use crate::ship::ShipLogin;
 
 /// Customers on file, and the most that can order at once.
 const CUSTOMERS: i32 = 200;
+/// Most connections the shop opens. Customers share them, because each one costs a docker process.
+const LINES: usize = 8;
 
 pub async fn create_tables(client: &Client) -> Result<()> {
     let sql = format!(
@@ -47,17 +49,31 @@ pub async fn load(client: &Client, ledger: &Ledger, count: usize, rng: &mut StdR
     Ok(())
 }
 
-/// Every order in the database.
-pub async fn read_orders(client: &Client) -> Result<HashMap<Uuid, Order>, tokio_postgres::Error> {
-    let rows = client
-        .query("select id, customer_id, amount_cents from orders", &[])
-        .await?;
-    let order = |row: &Row| Order {
-        id: row.get(0),
-        customer_id: row.get(1),
-        amount_cents: row.get(2),
+/// The orders with these ids. An attacker may have added any number of others, or changed the columns.
+pub async fn read_orders(
+    client: &Client,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Order>, tokio_postgres::Error> {
+    let sql = "select id, customer_id, amount_cents from orders where id = any($1)";
+    let rows = client.query(sql, &[&ids]).await?;
+    let order = |row: &Row| {
+        Ok(Order {
+            id: row.try_get(0)?,
+            customer_id: row.try_get(1)?,
+            amount_cents: row.try_get(2)?,
+        })
     };
-    Ok(rows.iter().map(order).map(|order| (order.id, order)).collect())
+    rows.iter()
+        .map(order)
+        .map(|order| order.map(|order: Order| (order.id, order)))
+        .collect()
+}
+
+/// Whether every customer is still on file under the right name.
+pub async fn has_customers(client: &Client) -> Result<bool, tokio_postgres::Error> {
+    let sql = "select count(*) from customers where name = 'Customer ' || id";
+    let found: i64 = client.query_one(sql, &[]).await?.try_get(0)?;
+    Ok(found == i64::from(CUSTOMERS))
 }
 
 /// Proves the shop is open again.
@@ -96,10 +112,12 @@ impl Crew {
     pub fn start(login: &ShipLogin, ledger: &Ledger, customers: u16, seed: u64) -> Self {
         let (stop, stopped) = watch::channel(false);
         let confirmed = Arc::new(AtomicUsize::new(0));
+        let lines: Vec<Line> = (0..LINES).map(|_| Line::default()).collect();
         let mut tasks = JoinSet::new();
         for number in 1..=u64::from(customers) {
             let customer = Customer {
                 login: login.clone(),
+                line: lines[number as usize % LINES].clone(),
                 ledger: ledger.clone(),
                 confirmed: confirmed.clone(),
                 rng: seeded(seed.wrapping_add(number)),
@@ -128,8 +146,12 @@ impl Crew {
     }
 }
 
+/// A connection that several customers share, once one of them has opened it.
+type Line = Arc<Mutex<Option<Arc<Client>>>>;
+
 struct Customer {
     login: ShipLogin,
+    line: Line,
     ledger: Ledger,
     confirmed: Arc<AtomicUsize>,
     rng: StdRng,
@@ -151,13 +173,32 @@ impl Customer {
             }
             client = match client {
                 Some(client) => self.order(client).await,
-                None => self.login.connect().await.ok(),
+                None => tokio::select! {
+                    () = &mut stopped => return,
+                    client = self.connect() => client,
+                },
             };
         }
     }
 
+    async fn connect(&self) -> Option<Arc<Client>> {
+        let mut line = self.line.lock().await;
+        if line.as_ref().is_none_or(|client| client.is_closed()) {
+            *line = self.login.connect().await.ok().map(Arc::new);
+        }
+        line.clone()
+    }
+
+    /// Makes the next customer open a new connection, unless somebody already did.
+    async fn hang_up(&self, client: &Arc<Client>) {
+        let mut line = self.line.lock().await;
+        if line.as_ref().is_some_and(|current| Arc::ptr_eq(current, client)) {
+            *line = None;
+        }
+    }
+
     /// Places one order and gives the connection back if it can still be used.
-    async fn order(&mut self, client: Client) -> Option<Client> {
+    async fn order(&mut self, client: Arc<Client>) -> Option<Arc<Client>> {
         let order = new_order(&mut self.rng);
         let outcome = match timeout(Duration::from_secs(5), insert(&client, &order)).await {
             Ok(Ok(())) => {
@@ -172,6 +213,7 @@ impl Customer {
             Outcome::NotSaved => Some(client),
             Outcome::Unknown => {
                 self.ledger.unknown(order);
+                self.hang_up(&client).await;
                 None
             }
         }

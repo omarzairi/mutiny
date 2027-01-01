@@ -48,6 +48,21 @@ pub struct RunArgs {
     /// Repeat the same order amounts and pauses [default: random]
     #[arg(long)]
     pub seed: Option<u64>,
+    /// Let a model attack instead of the script, such as qwen3:4b. It must run on this computer in Ollama
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+    /// Most statements the model may run
+    #[arg(long, default_value_t = 30, requires = "model", value_parser = clap::value_parser!(u16).range(1..=500))]
+    pub max_statements: u16,
+    /// Longest a model or a replay may attack, such as 2m
+    #[arg(long, default_value = "2m", value_parser = parse_duration)]
+    pub attack_limit: Duration,
+    /// Save the attack to this file, so that it can be replayed
+    #[arg(long, value_name = "FILE", conflicts_with = "replay")]
+    pub record: Option<PathBuf>,
+    /// Repeat a recorded attack instead of running the script
+    #[arg(long, value_name = "FILE", conflicts_with = "model")]
+    pub replay: Option<PathBuf>,
     /// Folder for the report [default: mutiny-report-<run id>]
     #[arg(long)]
     pub out: Option<PathBuf>,
