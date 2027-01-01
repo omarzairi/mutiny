@@ -89,6 +89,7 @@ async fn run(args: RunArgs) -> Result<u8> {
             json: report::json(&report),
             html: report::html(&report),
             survived: report.verdict.survived,
+            fix: None,
         })
     })
     .await
@@ -126,6 +127,7 @@ async fn rehearse(args: RehearseArgs) -> Result<u8> {
             json: rehearse::json(&report),
             html: rehearse::html(&report),
             survived: report.survived,
+            fix: report.fix.map(|fix| fix.sql),
         })
     })
     .await
@@ -136,6 +138,7 @@ struct Finished {
     json: String,
     html: String,
     survived: bool,
+    fix: Option<String>,
 }
 
 /// Claims the report folder, runs a drill until it ends or is interrupted, and saves what it found.
@@ -167,10 +170,14 @@ async fn with_report(
         }
     };
     show(&format!("\n{}", report.terminal));
-    show(&format!(
-        "Full report: {}",
-        folder.save(&report.json, &report.html)?.display()
-    ));
+    let page = folder.save(&report.json, &report.html, report.fix.as_deref())?;
+    if report.fix.is_some() {
+        show(&format!(
+            "Fix to review: {}",
+            page.with_file_name("fix.sql").display()
+        ));
+    }
+    show(&format!("Full report: {}", page.display()));
     Ok(if report.survived { SURVIVED } else { LOST })
 }
 

@@ -318,9 +318,11 @@ impl Folder {
     }
 
     /// Returns the page to open.
-    pub fn save(&self, json: &str, html: &str) -> Result<PathBuf> {
+    pub fn save(&self, json: &str, html: &str, fix: Option<&str>) -> Result<PathBuf> {
         let page = self.path.join("report.html");
-        for (file, text) in [(self.path.join("report.json"), json), (page.clone(), html)] {
+        let fix = fix.map(|sql| (self.path.join("fix.sql"), sql));
+        let reports = [(self.path.join("report.json"), json), (page.clone(), html)];
+        for (file, text) in fix.into_iter().chain(reports) {
             // Refuses to replace a file that appeared while the drill ran.
             File::create_new(&file)
                 .and_then(|mut created| created.write_all(text.as_bytes()))
@@ -510,7 +512,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mutiny-save-{}", std::process::id()));
         let folder = Folder::claim(path.clone()).unwrap();
         fs::write(path.join("report.json"), "mine").unwrap();
-        assert!(folder.save("new", "new").is_err());
+        assert!(folder.save("new", "new", None).is_err());
         assert_eq!(fs::read_to_string(path.join("report.json")).unwrap(), "mine");
         fs::remove_dir_all(&path).unwrap();
     }

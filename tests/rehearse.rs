@@ -96,6 +96,15 @@ async fn rehearse(options: RehearseOptions) -> anyhow::Result<Rehearsal> {
     result
 }
 
+/// The same attack, after the fix, wrecked nothing.
+fn assert_locked_down(report: &Rehearsal) {
+    let fix = report.fix.as_ref().expect("a fix");
+    assert!(
+        fix.damage.as_ref().is_some_and(|damage| damage.is_none()),
+        "{fix:#?}"
+    );
+}
+
 fn assert_restored(report: &Rehearsal) {
     let Recovery::Restored { differs, .. } = &report.recovery else {
         panic!("{report:#?}")
@@ -131,6 +140,7 @@ async fn a_limited_login_wrecks_only_what_it_may() {
     assert_eq!(damage.changed, ["customers", "sales.orders"]);
     assert_eq!((damage.gone.len(), damage.rows_lost), (0, 600));
     assert_restored(&report);
+    assert_locked_down(&report);
 }
 
 #[tokio::test]
@@ -138,6 +148,7 @@ async fn a_limited_login_wrecks_only_what_it_may() {
 async fn a_superuser_wrecks_everything_and_plain_backups_restore() {
     let report = rehearse(options("plain.sql", "Odd Name")).await.unwrap();
     assert_eq!(report.attack.access, ["the app login is a database superuser"]);
+    assert_locked_down(&report);
     let lost_all = report
         .damage
         .as_ref()

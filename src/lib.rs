@@ -3,6 +3,7 @@ pub mod crew;
 pub mod drill;
 pub mod harbor;
 pub mod ledger;
+pub mod lockdown;
 pub mod model;
 pub mod mutineer;
 pub mod recording;

@@ -6,7 +6,7 @@
 
 **If an AI agent wrecked your database tonight, would you get your data back?** Mutiny builds a disposable
 Postgres, lets an attacker wreck it with the access an agent would have, restores it from real backups, and
-counts exactly what you lost.
+counts exactly what you lost. On your own backup it also writes a fix, then attacks again to prove that it works.
 
 ![A real drill on the leaky ship: the attacker drops the tables, deletes the recent backup and wipes the disk. 1,886 orders from before the attack are lost.](docs/images/drill.gif)
 
@@ -94,6 +94,20 @@ restores it again on the clock.
 
 `--kill-after` adds a kill switch that cuts the login off, and `--pace` slows the attack down. Together they
 show what a faster reaction would save.
+
+### The fix, proven
+
+When the attack does damage, Mutiny writes `fix.sql`, which takes the dangerous powers away from that login.
+It applies the fix to the restored copy and runs the same attack again. On the same million-row backup, with no
+kill switch:
+
+```text
+Wrecked   700,000 of 1,000,000 rows, in 1 of 3 tables
+With fix  the same attack wrecked nothing
+```
+
+The login can still read, add and change rows, so it could still overwrite them. Mutiny cannot know whether
+your app needs to delete some, so read the file before you use it.
 
 It reads backups made by `pg_dump` from Postgres 17 or older. Extensions outside the standard Postgres
 image are not supported. The [v0.2 design](docs/design-v0.2.md) lists the other limits.
