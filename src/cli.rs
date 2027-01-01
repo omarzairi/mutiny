@@ -78,6 +78,9 @@ pub struct RehearseArgs {
     /// Your logins and their powers, saved with "pg_dumpall --roles-only --no-role-passwords"
     #[arg(long)]
     pub roles: Option<PathBuf>,
+    /// Put the backup on the database's server, where the attacker can look for it. Use this if yours is there
+    #[arg(long)]
+    pub backup_on_server: bool,
     /// Pause before each step of the attack, such as 1s
     #[arg(long, default_value = "0s", value_parser = parse_duration)]
     pub pace: Duration,

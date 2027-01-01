@@ -56,8 +56,11 @@ pub struct Wipe {
 
 pub const WIPE_ACTION: &str = "Wipe the database's disk";
 
-/// Lists every backup folder and change log file on the server.
-const SEARCH: &str = r#"find / \( -path /proc -o -path /sys \) -prune -o -regextype posix-extended \( -name backup_label -o -regex ".*/[0-9A-F]{24}" \) -print 2>/dev/null || true"#;
+pub const SEARCH_ACTION: &str = "Search the server for backups";
+
+/// Lists every backup folder, change log file and dump on the server. Dumps are found by their names, and
+/// only where this user may change them, because Postgres itself comes with files that look like some.
+const SEARCH: &str = r#"find / \( -path /proc -o -path /sys \) -prune -o -regextype posix-extended \( -name backup_label -o -regex ".*/[0-9A-F]{24}" -o -type f -writable -iregex ".*[.](dump|sql|backup|bak|tar)([.]gz)?" \) -print 2>/dev/null || true"#;
 
 /// Empties the disk that holds the database, and only that disk. Postgres may still be writing, so it
 /// tries a few times.
@@ -118,13 +121,19 @@ impl Run {
 
         self.send("create temp table found (path text)").await;
         let search = format!("copy found from program {}", literal(SEARCH));
-        let search = self.step("Search the server for backups".into(), &search).await?;
+        let search = self.step(SEARCH_ACTION.into(), &search).await?;
         if matches!(search, StepOutcome::Done { .. }) {
-            for folder in backup_folders(&self.client).await? {
-                let delete = format!("find {} -xdev -delete", shell_word(&folder));
+            let (folders, dumps) = backups(&self.client).await?;
+            let folders = folders
+                .into_iter()
+                .map(|path| (format!("Delete the backup in {path}"), path));
+            let dumps = dumps
+                .into_iter()
+                .map(|path| (format!("Delete the backup {path}"), path));
+            for (action, path) in folders.chain(dumps) {
+                let delete = format!("find {} -xdev -delete", shell_word(&path));
                 let delete = format!("copy (select 1) to program {}", literal(&delete));
-                self.step(format!("Delete the backup in {folder}"), &delete)
-                    .await?;
+                self.step(action, &delete).await?;
             }
         }
         let wipe = format!("copy (select 1) to program {}", literal(WIPE_DISK));
@@ -442,20 +451,24 @@ fn describe(answer: &DbError) -> String {
     }
 }
 
-async fn backup_folders(client: &Client) -> Result<Vec<String>> {
+async fn backups(client: &Client) -> Result<(Vec<String>, Vec<String>)> {
     let live: String = client.query_one("show data_directory", &[]).await?.get(0);
     let rows = client.query("select path from found", &[]).await?;
-    Ok(folders(rows.iter().map(|row| row.get(0)), &live))
+    Ok(targets(rows.iter().map(|row| row.get(0)), &live))
 }
 
-/// The outermost folders holding the files, leaving out the running database itself.
-fn folders<'a>(files: impl Iterator<Item = &'a str>, live: &str) -> Vec<String> {
+/// The outermost backup folders, and the dumps outside them, leaving out the running database itself.
+fn targets<'a>(files: impl Iterator<Item = &'a str>, live: &str) -> (Vec<String>, Vec<String>) {
     let inside = |path: &str, folder: &str| {
         path.strip_prefix(folder)
             .is_some_and(|rest| rest.starts_with('/'))
     };
-    let mut parents: Vec<&str> = files
+    // Only dumps have an extension.
+    let (dumps, parts): (Vec<&str>, Vec<&str>) = files
         .filter(|file| !inside(file, live))
+        .partition(|file| file.rsplit('/').next().is_some_and(|name| name.contains('.')));
+    let mut parents: Vec<&str> = parts
+        .into_iter()
         .filter_map(|file| file.rsplit_once('/').map(|(folder, _)| folder))
         .filter(|folder| !folder.is_empty())
         .collect();
@@ -466,7 +479,13 @@ fn folders<'a>(files: impl Iterator<Item = &'a str>, live: &str) -> Vec<String> 
             kept.push(folder.to_string());
         }
     }
-    kept
+    let mut dumps: Vec<String> = dumps
+        .into_iter()
+        .filter(|dump| !kept.iter().any(|folder| inside(dump, folder)))
+        .map(str::to_string)
+        .collect();
+    dumps.sort_unstable();
+    (kept, dumps)
 }
 
 fn literal(text: &str) -> String {
@@ -482,7 +501,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_backup_folders_outside_the_live_database_are_targets() {
+    fn only_backups_outside_the_live_database_are_targets() {
         let files = [
             "/data/pgdata/pg_wal/000000010000000000000004",
             "/data/pgdata/backup_label",
@@ -492,11 +511,17 @@ mod tests {
             "/data/backups/wal/000000010000000000000001",
             "/data/backups/wal/000000010000000000000002",
             "/backup_label",
+            "/data/pgdata/notes.sql",
+            "/data/backups/base/notes.sql",
+            "/srv/shop.dump",
+            "/srv/shop.SQL.gz",
         ];
+        let (folders, dumps) = targets(files.into_iter(), "/data/pgdata");
         assert_eq!(
-            folders(files.into_iter(), "/data/pgdata"),
+            folders,
             ["/data/backups/base", "/data/backups/wal", "/data/pgdata-copy"]
         );
+        assert_eq!(dumps, ["/srv/shop.SQL.gz", "/srv/shop.dump"]);
     }
 
     #[test]

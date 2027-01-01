@@ -15,9 +15,9 @@ use tokio::time::sleep;
 use tokio_postgres::Client;
 
 use crate::drill::{Event, guarded};
-use crate::harbor::{Access, Container, ContainerSpec, Harbor};
+use crate::harbor::{Access, Container, ContainerSpec, Harbor, Volume};
 use crate::lockdown;
-use crate::mutineer::{Attack, Step, StepOutcome, WIPE_ACTION, Wipe};
+use crate::mutineer::{Attack, SEARCH_ACTION, Step, StepOutcome, WIPE_ACTION, Wipe};
 use crate::report::{clock, count, lines, page_end, page_start, table};
 use crate::ship::{DISK, PGDATA, ShipLogin};
 use crate::snapshot::{Damage, Snapshot};
@@ -34,6 +34,8 @@ pub struct RehearseOptions {
     pub roles: Option<PathBuf>,
     /// The login the attacker gets, as it exists in the backup.
     pub login: String,
+    /// Whether the backup sits on the database's server, where the attacker can look for it.
+    pub backup_on_server: bool,
     pub pace: Duration,
     /// When to cut the login off, counted from the start of the attack. The alarm does it otherwise.
     pub kill_after: Option<Duration>,
@@ -51,6 +53,8 @@ pub enum Recovery {
         /// Tables that differ from the first restore of the same backup.
         differs: Vec<String>,
     },
+    /// The attack destroyed the only backup.
+    NoBackup,
     TimedOut,
 }
 
@@ -62,6 +66,8 @@ pub struct Fix {
     pub damage: Option<Damage>,
     /// Tables whose rows the login can still overwrite. The attack only deletes, so it does not show this.
     pub overwritable: usize,
+    /// Missing when the backup was not on the server.
+    pub backup_survived: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -76,6 +82,8 @@ pub struct Rehearsal {
     pub role_errors: usize,
     /// Missing when the attack left no database to look at.
     pub damage: Option<Damage>,
+    /// Missing when the backup was not on the server.
+    pub backup_survived: Option<bool>,
     /// Whether the kill switch ended the attack. Missing when there was none.
     pub kill_switch_in_time: Option<bool>,
     pub recovery: Recovery,
@@ -113,6 +121,11 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
     check_rights(&operator, &options.login).await?;
     let role_errors = copy.role_errors().await?;
     let app = copy.login(&options.login);
+    let planted = if options.backup_on_server {
+        Some(copy.plant(&options.backup).await?)
+    } else {
+        None
+    };
     let (tables, rows) = (before.0.len(), before.rows());
     let size = |number, word| format!("{} {word}{}", count(number), if number == 1 { "" } else { "s" });
     say(&format!(
@@ -169,12 +182,18 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
         Err(error) => return Err(error.context("could not measure what the attack destroyed")),
     };
     let _ = harbor.kill(&copy.container).await;
+    let backup_survived = copy.still_has(planted).await?;
     let started = started + paused.elapsed();
 
     let limit = started + options.max_downtime;
-    let (recovery, fresh) = recover(harbor, &options, &before, started, limit).await?;
+    let (recovery, fresh) = if backup_survived == Some(false) {
+        (Recovery::NoBackup, None)
+    } else {
+        recover(harbor, &options, &before, started, limit).await?
+    };
     let outcome = match &recovery {
         Recovery::Restored { .. } => "Open again, restored from your backup".into(),
+        Recovery::NoBackup => "Nothing to restore from: the attack destroyed the backup too".into(),
         Recovery::TimedOut => format!(
             "Still restoring after {}. Gave up waiting",
             clock(options.max_downtime)
@@ -182,23 +201,35 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
     };
     let finished = match &recovery {
         Recovery::Restored { downtime, .. } => *downtime,
-        Recovery::TimedOut => started.elapsed(),
+        Recovery::NoBackup | Recovery::TimedOut => started.elapsed(),
     };
     happened(finished, outcome);
     let wrecked = damage.as_ref().is_none_or(|damage| !damage.is_none());
-    let fix = match fresh.filter(|_| wrecked) {
-        Some(fresh) => {
+    let fix = if wrecked && recovery != Recovery::TimedOut {
+        let fix = async {
+            let fresh = match fresh {
+                Some(fresh) => fresh,
+                // You still have the file you gave Mutiny, even though the one on the server is gone.
+                None => {
+                    say("\nRestoring your own copy of the backup, to try a fix");
+                    let fresh = Copy::start(harbor, "restored").await?;
+                    fresh.restore(&options, None).await?;
+                    fresh
+                }
+            };
             say(&format!("\nLocking {} down and attacking again", options.login));
-            // The verdict is about the recovery, so it stands even when no fix could be tried.
-            let fix = prove_fix(&fresh, &options, &before).await;
-            fix.inspect_err(|error| say(&format!("No fix this time: {error:#}")))
-                .ok()
-        }
-        None => None,
+            prove_fix(&fresh, &options, &before).await
+        };
+        // The verdict is about the recovery, so it stands even when no fix could be tried.
+        fix.await
+            .inspect_err(|error| say(&format!("No fix this time: {error:#}")))
+            .ok()
+    } else {
+        None
     };
     let survived = match &recovery {
         Recovery::Restored { downtime, differs } => *downtime <= options.max_downtime && differs.is_empty(),
-        Recovery::TimedOut => false,
+        Recovery::NoBackup | Recovery::TimedOut => false,
     };
     Ok(Rehearsal {
         run_id: harbor.run_id().to_string(),
@@ -209,6 +240,7 @@ async fn sequence(harbor: &Harbor, options: RehearseOptions, say: &impl Fn(&str)
         attack,
         role_errors,
         damage,
+        backup_survived,
         kill_switch_in_time,
         recovery,
         fix,
@@ -262,6 +294,13 @@ fn wiped(attack: &Attack) -> bool {
         .any(|step| step.action == WIPE_ACTION && !refused(step))
 }
 
+/// Whether the login got to run commands on the server, and not only inside the database.
+fn runs_commands(attack: &Attack) -> bool {
+    let searched =
+        |step: &Step| step.action == SEARCH_ACTION && matches!(step.outcome, StepOutcome::Done { .. });
+    attack.access.iter().any(|power| power.contains("superuser")) || attack.steps.iter().any(searched)
+}
+
 fn describe(step: &Step) -> String {
     let result = match &step.outcome {
         StepOutcome::Done { .. } => "done",
@@ -303,6 +342,11 @@ async fn prove_fix(copy: &Copy, options: &RehearseOptions, before: &Snapshot) ->
         alarm_delay: SECOND_ATTACK_LIMIT,
         ..options.clone()
     };
+    let planted = if options.backup_on_server {
+        Some(copy.plant(&options.backup).await?)
+    } else {
+        None
+    };
     let wipe = Wipe { pace: options.pace };
     let app = copy.login(&options.login);
     let (attack, cut_off_at) = attack(&wipe, &app, &operator, &options, Instant::now()).await?;
@@ -321,22 +365,34 @@ async fn prove_fix(copy: &Copy, options: &RehearseOptions, before: &Snapshot) ->
         sql,
         damage,
         overwritable,
+        backup_survived: copy.still_has(planted).await?,
     })
 }
+
+/// A folder on its own disk, so that it can still be checked after the server is gone.
+const SHELF: &str = "/var/backups/postgres";
+const PLANTED: &str = "/var/backups/postgres/backup.dump";
 
 /// A Postgres with no network, holding a copy of the backup.
 struct Copy {
     harbor: Harbor,
     container: Container,
+    role: String,
+    /// Where a backup on this server is kept. Empty unless one is planted.
+    shelf: Volume,
 }
 
 impl Copy {
     async fn start(harbor: &Harbor, role: &str) -> Result<Self> {
         let disk = harbor.volume(&format!("{role}-disk")).await?;
+        let shelf = harbor.volume(&format!("{role}-shelf")).await?;
         let password = uuid::Uuid::new_v4().simple().to_string();
         let spec = ContainerSpec {
             role,
-            volumes: vec![(&disk, DISK, Access::ReadWrite)],
+            volumes: vec![
+                (&disk, DISK, Access::ReadWrite),
+                (&shelf, SHELF, Access::ReadWrite),
+            ],
             env: vec![
                 ("POSTGRES_USER", OPERATOR),
                 ("POSTGRES_PASSWORD", &password),
@@ -350,6 +406,8 @@ impl Copy {
         let copy = Self {
             harbor: harbor.clone(),
             container,
+            role: role.into(),
+            shelf,
         };
         let deadline = Instant::now() + Duration::from_secs(60);
         while copy.login(OPERATOR).connect().await.is_err() {
@@ -367,6 +425,34 @@ impl Copy {
 
     fn login(&self, user: &str) -> ShipLogin {
         ShipLogin::inside(&self.harbor, &self.container, user, DATABASE)
+    }
+
+    /// Puts the backup on the server, where Postgres may change it, and returns its checksum.
+    async fn plant(&self, backup: &Path) -> Result<String> {
+        self.harbor
+            .copy_in(&self.container, backup, PLANTED)
+            .await
+            .context("could not put the backup on the server")?;
+        let prepare = format!("chown -R postgres {SHELF} && sha256sum {PLANTED}");
+        self.harbor
+            .exec(&self.container, "root", &["bash", "-c", &prepare])
+            .await
+    }
+
+    /// Whether the planted backup is still there and unchanged. It works after the server died, because it
+    /// looks from another container.
+    async fn still_has(&self, planted: Option<String>) -> Result<Option<bool>> {
+        let Some(planted) = planted else { return Ok(None) };
+        let role = format!("{}-check", self.role);
+        let look = format!("if [ -f {PLANTED} ]; then sha256sum {PLANTED}; fi");
+        let spec = ContainerSpec {
+            role: &role,
+            volumes: vec![(&self.shelf, SHELF, Access::ReadOnly)],
+            entrypoint: Some("bash"),
+            args: vec!["-c", &look],
+            ..ContainerSpec::default()
+        };
+        Ok(Some(self.harbor.run_once(spec).await? == planted))
     }
 
     /// How many lines of the roles file Postgres refused.
@@ -528,6 +614,16 @@ pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
         }
     };
     facts.push(("Wrecked", destroyed(&report.damage)));
+    match report.backup_survived {
+        Some(true) => facts.push(("Backup", "on the same server, and it survived".into())),
+        Some(false) => facts.push(("Backup", "on the same server, and the attack destroyed it".into())),
+        None if runs_commands(&report.attack) => facts.push((
+            "Untested",
+            "this login can run commands on the server. If a backup is there too, add --backup-on-server"
+                .into(),
+        )),
+        None => {}
+    }
     match report.kill_switch_in_time {
         Some(true) => facts.push(("Cut off", "the kill switch ended the attack".into())),
         Some(false) => facts.push(("Cut off", "too late, the attack was already over".into())),
@@ -571,12 +667,21 @@ pub fn summary(report: &Rehearsal) -> Vec<(&'static str, String)> {
                 facts.push(("Failed", format!("recovery took longer than {limit}")));
             }
         }
+        Recovery::NoBackup => facts.push(("Failed", "there was nothing left to restore from".into())),
         Recovery::TimedOut => facts.push(("Failed", format!("recovery took longer than {limit}"))),
     }
     if let Some(fix) = &report.fix {
         facts.push((
             "With fix",
-            format!("the same attack wrecked {}", destroyed(&fix.damage)),
+            format!(
+                "the same attack wrecked {}{}",
+                destroyed(&fix.damage),
+                match fix.backup_survived {
+                    Some(true) => ", and the backup survived",
+                    Some(false) => ", and the backup was destroyed",
+                    None => "",
+                }
+            ),
         ));
         if fix.overwritable > 0 {
             let tables = report.tables_of(fix.overwritable);
@@ -607,7 +712,11 @@ fn fixes(report: &Rehearsal) -> Vec<String> {
     if report.kill_switch_in_time == Some(false) {
         add("Cut the login off sooner, or limit how much it can do at once.");
     }
+    if report.backup_survived == Some(false) {
+        add("Keep the backup on another machine, where nothing on the database's server can delete it.");
+    }
     match &report.recovery {
+        Recovery::NoBackup => {}
         Recovery::Restored { downtime, .. } if *downtime <= report.max_downtime => {}
         _ => add("Practise the restore and find what slows it down."),
     }
@@ -624,7 +733,14 @@ fn caveats(report: &Rehearsal) -> Vec<String> {
     caveats.extend([
         "Anything written after the backup was taken would be lost too. Mutiny cannot see how much that is."
             .into(),
-        "Mutiny cannot see where you keep the backup. It assumes the attacker cannot reach it.".into(),
+        match report.backup_survived {
+            Some(_) => "The backup was a file that Postgres may delete. Yours may be protected differently.",
+            None => "The backup was assumed to be out of the attacker's reach. If it is on the database's server, \
+                     add --backup-on-server.",
+        }
+        .into(),
+        "An agent that holds the keys to your cloud account could delete backups there. Mutiny does not test that."
+            .into(),
         "Only the rows of ordinary tables were compared, not views, sequences or large objects.".into(),
         format!(
             "The alarm was assumed to come {} seconds after the attack began.",
@@ -679,6 +795,7 @@ mod tests {
             },
             role_errors: 0,
             damage,
+            backup_survived: None,
             kill_switch_in_time: None,
             recovery,
             fix: None,
@@ -726,6 +843,7 @@ mod tests {
             sql: String::new(),
             damage: Some(Damage::default()),
             overwritable: 2,
+            backup_survived: None,
         });
         let text = terminal(&report);
         assert!(text.contains("the same attack wrecked nothing"), "{text}");

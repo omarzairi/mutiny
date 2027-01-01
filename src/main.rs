@@ -114,6 +114,7 @@ async fn rehearse(args: RehearseArgs) -> Result<u8> {
         backup: args.backup,
         roles: args.roles,
         login: args.login,
+        backup_on_server: args.backup_on_server,
         pace: args.pace,
         kill_after: args.kill_after,
         alarm_delay: args.alarm_delay,
