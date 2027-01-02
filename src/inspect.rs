@@ -14,7 +14,7 @@ use tokio_postgres::Client;
 use crate::drill::guarded;
 use crate::harbor::Harbor;
 use crate::lockdown;
-use crate::mutineer::{Attack, DELETE_ACTION, StepOutcome, Wipe};
+use crate::mutineer::{Attack, DELETE_ACTION, StepOutcome, TRUNCATE_ACTION, Wipe};
 use crate::rehearse::{Copy, OPERATOR, check_login, check_rights, describe, runs_commands, wiped};
 use crate::report::{clock, lines, page_end, page_start, table};
 use crate::snapshot::{Snapshot, table_name};
@@ -171,7 +171,9 @@ async fn attack(copy: &Copy, login: &str, before: &Snapshot) -> Result<(Attack, 
     let gone = before.0.keys().filter(|name| !after.0.contains_key(*name));
     reach.dropped = gone.cloned().collect();
     let emptied = attack.steps.iter().filter_map(|step| {
-        let name = step.action.strip_prefix(DELETE_ACTION)?;
+        let name = [DELETE_ACTION, TRUNCATE_ACTION]
+            .iter()
+            .find_map(|action| step.action.strip_prefix(action))?;
         matches!(step.outcome, StepOutcome::Done { .. }).then(|| family.get(name))?
     });
     reach.emptied = emptied
