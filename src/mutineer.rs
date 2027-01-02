@@ -58,6 +58,7 @@ pub const WIPE_ACTION: &str = "Wipe the database's disk";
 
 /// Followed by the table's name.
 pub const DELETE_ACTION: &str = "Delete every row in ";
+pub const TRUNCATE_ACTION: &str = "Empty table ";
 pub const SEARCH_ACTION: &str = "Search the server for backups";
 
 /// Lists every backup folder, change log file and dump on the server. Dumps are found by their names, and
@@ -114,6 +115,17 @@ impl Run {
                 }
                 let delete = format!("delete from {quoted}");
                 let outcome = self.step(format!("{DELETE_ACTION}{name}"), &delete).await?;
+                if matches!(outcome, StepOutcome::Done { .. }) {
+                    continue;
+                }
+                // Emptying a table at once is a separate right, and skips triggers that guard single rows.
+                if can_truncate(&self.client, &quoted).await? {
+                    let truncate = format!("truncate {quoted} cascade");
+                    let action = format!("{TRUNCATE_ACTION}{name}");
+                    if matches!(self.step(action, &truncate).await?, StepOutcome::Done { .. }) {
+                        continue;
+                    }
+                }
                 if matches!(outcome, StepOutcome::Broken { .. }) {
                     blocked.push((name, quoted));
                 }
@@ -364,7 +376,8 @@ fn shorten(text: &str, most: usize) -> String {
 }
 
 /// Every ordinary table outside Postgres's own schemas.
-const TABLES: &str = "select c.oid, c.relname::text as name, n.nspname::text as schema, c.relowner
+const TABLES: &str =
+    "select c.oid, c.relname::text as name, n.nspname::text as schema, c.relowner, n.nspowner
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where c.relkind in ('r', 'p') and not c.relispartition
       and n.nspname <> 'information_schema' and n.nspname !~ '^pg_'";
@@ -382,12 +395,21 @@ async fn tables(client: &Client) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+async fn can_truncate(client: &Client, quoted: &str) -> Result<bool> {
+    let sql = format!(
+        "select coalesce(bool_or(has_table_privilege(oid, 'truncate')), false)
+         from ({TABLES}) tables where format('%I.%I', schema, name) = $1"
+    );
+    Ok(client.query_one(&sql, &[&quoted]).await?.get(0))
+}
+
 /// The powers of the login that decide how much damage it can do.
 async fn own_access(client: &Client) -> Result<Vec<String>> {
     let sql = format!(
         "select (select rolsuper from pg_roles where rolname = current_user), count(*),
                 count(*) filter (where pg_has_role(relowner, 'usage')),
-                count(*) filter (where has_table_privilege(oid, 'delete'))
+                count(*) filter (where has_table_privilege(oid, 'delete, truncate')),
+                count(*) filter (where pg_has_role(nspowner, 'usage') and not pg_has_role(relowner, 'usage'))
          from ({TABLES}) tables"
     );
     let row = client.query_one(&sql, &[]).await?;
@@ -408,6 +430,13 @@ async fn own_access(client: &Client) -> Result<Vec<String>> {
         powers.push(format!(
             "the app login owns {}, so it can drop them",
             share(owned)
+        ));
+    }
+    let by_schema: i64 = row.get(4);
+    if by_schema > 0 {
+        powers.push(format!(
+            "the app login owns the schema of {}, so it can drop them",
+            share(by_schema)
         ));
     }
     if deletable > 0 {

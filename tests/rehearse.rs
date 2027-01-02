@@ -454,3 +454,50 @@ async fn a_rehearsal_without_rows_is_never_called_harmless() {
     let error = rehearse(options("tables.sql", "app")).await.unwrap_err();
     assert!(error.to_string().contains("mutiny inspect"), "{error:#}");
 }
+
+/// Each login reaches the same table another way, and none of them owns it.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn the_fix_closes_every_way_to_destroy_a_table() {
+    let backup = "CREATE SCHEMA by_everyone; CREATE SCHEMA by_group; CREATE SCHEMA by_truncate; CREATE SCHEMA by_schema;
+CREATE TABLE by_everyone.notes (id int);
+CREATE TABLE by_group.notes (id int);
+CREATE TABLE by_truncate.notes (id int);
+CREATE TABLE by_schema.notes (id int);
+GRANT USAGE ON SCHEMA by_everyone TO everyone_app;
+GRANT SELECT, DELETE ON by_everyone.notes TO PUBLIC;
+GRANT USAGE ON SCHEMA by_group TO writers;
+GRANT SELECT, INSERT, DELETE ON by_group.notes TO writers;
+GRANT USAGE ON SCHEMA by_truncate TO truncate_app;
+GRANT SELECT, TRUNCATE ON by_truncate.notes TO truncate_app;
+ALTER SCHEMA by_schema OWNER TO schema_app;
+GRANT SELECT ON by_schema.notes TO schema_app;";
+    let roles =
+        "CREATE ROLE writers; CREATE ROLE team; CREATE ROLE everyone_app LOGIN; CREATE ROLE group_app LOGIN;
+CREATE ROLE truncate_app LOGIN; CREATE ROLE schema_app LOGIN;
+GRANT writers TO team; GRANT team TO group_app;";
+    let options = written("ways", backup, roles);
+    let look = |login| inspect(options.backup.clone(), options.roles.clone(), login);
+    let (everyone, group, truncate, schema) = tokio::join!(
+        look("everyone_app"),
+        look("group_app"),
+        look("truncate_app"),
+        look("schema_app"),
+    );
+    let mut open = Vec::new();
+    for (way, report) in [
+        ("by_everyone", everyone),
+        ("by_group", group),
+        ("by_truncate", truncate),
+        ("by_schema", schema),
+    ] {
+        let report = report.unwrap();
+        let table = format!("{way}.notes");
+        if !report.reach.emptied.contains(&table) && !report.reach.dropped.contains(&table) {
+            open.push(format!("{way}: the attack missed it"));
+        } else if !report.fix.as_ref().is_some_and(|fix| fix.reach.is_none()) {
+            open.push(format!("{way}: the fix left it open"));
+        }
+    }
+    assert!(open.is_empty(), "{open:#?}");
+}

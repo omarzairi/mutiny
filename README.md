@@ -130,6 +130,9 @@ Wrecked   700,000 of 1,000,000 rows, in 1 of 3 tables
 With fix  the same attack wrecked nothing
 ```
 
+The fix covers rights the login gets from a group, from `PUBLIC` or from owning the schema, not only its own.
+`PUBLIC` means every login, so `fix.sql` warns you when a line affects the others too.
+
 The login can still read, add and change rows, so it could still overwrite them. Mutiny cannot know whether
 your app needs to delete some, so read the file before you use it.
 

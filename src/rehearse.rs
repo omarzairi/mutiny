@@ -581,7 +581,7 @@ pub(crate) async fn check_login(operator: &Client, login: &str) -> Result<()> {
 /// Stops when the login has no rights at all, because an attack that cannot do anything proves nothing.
 pub(crate) async fn check_rights(operator: &Client, login: &str) -> Result<()> {
     let sql =
-        "select coalesce(bool_or(has_table_privilege($1, c.oid, 'select, insert, update, delete')), false)
+        "select coalesce(bool_or(has_table_privilege($1, c.oid, 'select, insert, update, delete, truncate')), false)
                from pg_class c join pg_namespace n on n.oid = c.relnamespace
                where c.relkind in ('r', 'p') and n.nspname <> 'information_schema' and n.nspname !~ '^pg_'";
     if !operator.query_one(sql, &[&login]).await?.get::<_, bool>(0) {
